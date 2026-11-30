@@ -67,6 +67,106 @@ function prepareActive(h, mode = "auto") {
     runtimeState.mode = ${JSON.stringify(mode)}; directXinhuoXOpen = null; xinhuoMarketplaceTabPromise = null;`);
 }
 
+test("a reply with no page receipt times out without clearing the order or replaying the action", async () => {
+  const h = await fixture(), entered = deferred(), heldReply = deferred();
+  prepareActive(h);
+  let now = 10000, fireDeadline;
+  h.c.Date = class extends Date { static now() { return now; } };
+  h.c.setTimeout = (callback, ms) => { fireDeadline = () => { now += ms; callback(); }; return 1; };
+  h.c.clearTimeout = () => {};
+  h.hooks.message = (_id, message) => {
+    if (message.type !== "RUN_X_REPLY") return { ok: true };
+    entered.resolve(message);
+    return heldReply.promise;
+  };
+
+  const operation = h.c.sendToTab(9, { type: "RUN_X_REPLY", runId: "current-run" });
+  const command = await entered.promise;
+  assert.equal(command.deadlineAt, now + 240000, "the page must know when this reply expires");
+  assert.equal(typeof fireDeadline, "function", "the worker must bound its wait independently of X");
+  fireDeadline();
+  assert.equal((await operation).uncertain, true);
+  await h.flush();
+  assert.equal(h.state().running, false);
+  assert.equal(h.stored[KEY].stage, "action_result_unknown");
+  assert.equal(h.stored[KEY].currentTask.taskKey, "/tasks/old");
+  assert.equal(h.stored[KEY].uncertainAction.type, "RUN_X_REPLY");
+  assert.ok(h.actions.some(([kind, tabId, message]) => kind === "message" && tabId === 9 && message.type === "CANCEL_X_RUN" && message.runId === "current-run"));
+
+  heldReply.resolve({ ok: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.state().stage, "action_result_unknown");
+  assert.equal(h.actions.filter(([kind, , message]) => kind === "message" && message.type === "RUN_X_REPLY").length, 1);
+});
+
+test("the X reply deadline also bounds receiver recovery and prevents a late send", async () => {
+  const h = await fixture(), recovering = deferred(), holdTab = deferred();
+  prepareActive(h);
+  let now = 10000, fireDeadline;
+  h.c.Date = class extends Date { static now() { return now; } };
+  h.c.setTimeout = (callback, ms) => { fireDeadline = () => { now += ms; callback(); }; return 1; };
+  h.c.clearTimeout = () => { fireDeadline = undefined; };
+  h.hooks.message = (_id, message) => {
+    if (message.type === "RUN_X_REPLY") throw new Error("Could not establish connection. Receiving end does not exist.");
+  };
+  h.hooks.get = () => { recovering.resolve(); return holdTab.promise; };
+
+  const operation = h.c.sendToTab(9, { type: "RUN_X_REPLY", runId: "current-run" });
+  await recovering.promise;
+  assert.equal(typeof fireDeadline, "function", "the delivery deadline must stay active during recovery");
+  fireDeadline();
+  const result = await operation;
+  assert.equal(result.ok, false);
+  assert.notEqual(result.uncertain, true, "Chrome confirmed the page did not receive the command");
+  assert.match(result.message, /超时/);
+  assert.equal(h.state().currentTask.taskKey, "/tasks/old");
+  holdTab.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.actions.filter(([kind]) => kind === "inject").length, 0);
+  assert.equal(h.actions.filter(([kind, , message]) => kind === "message" && message.type === "RUN_X_REPLY").length, 1);
+});
+
+test("a reply already sent to X blocks debug takeover until its receipt arrives", async () => {
+  const h = await fixture(), entered = deferred(), heldReply = deferred();
+  prepareActive(h);
+  h.c.getSettings = async () => ({ aiApiKey: "fixture" });
+  let takeovers = 0;
+  h.c.debugRunXinhuoXReply = async () => { takeovers++; return { ok: true }; };
+  h.hooks.message = (_id, message) => {
+    if (message.type !== "RUN_X_REPLY") return { ok: true };
+    entered.resolve();
+    return heldReply.promise;
+  };
+  const operation = h.c.sendToTab(9, { type: "RUN_X_REPLY", runId: "current-run" });
+  await entered.promise;
+  const takeover = await h.c.runManualDebugCommand({ type: "DEBUG_XINHUO_RUN_X_REPLY" }, 3);
+  heldReply.resolve({ ok: true });
+  assert.equal((await operation).ok, true);
+  assert.equal(takeover.ok, false);
+  assert.equal(takeovers, 0);
+});
+
+test("STOP and worker restore keep an order whose reply was sent without a receipt", async () => {
+  const h = await fixture(), entered = deferred(), heldReply = deferred();
+  prepareActive(h);
+  h.hooks.message = (_id, message) => {
+    if (message.type !== "RUN_X_REPLY") return { ok: true };
+    entered.resolve();
+    return heldReply.promise;
+  };
+  const operation = h.c.sendToTab(9, { type: "RUN_X_REPLY", runId: "current-run" });
+  await entered.promise;
+  await h.stop();
+  heldReply.resolve({ ok: true });
+  assert.equal((await operation).cancelled, true);
+  assert.equal(h.stored[KEY].uncertainAction?.type, "RUN_X_REPLY");
+  assert.equal(h.stored[KEY].currentTask?.taskKey, "/tasks/old");
+  await h.c.restoreRuntimeState();
+  assert.equal(h.state().manuallyStopped, true);
+  assert.equal(h.state().uncertainAction?.type, "RUN_X_REPLY");
+  assert.equal(h.state().currentTask?.taskKey, "/tasks/old");
+});
+
 test("STOP clears runtime records and old controls while preserving settings and completed history", async () => {
   const h = await fixture(), settings = clone(h.stored.settings), history = clone(h.stored.xinhuoReplyHistoryRecords);
   await h.stop(); await h.flush(); assertClean(h);
@@ -200,7 +300,7 @@ for (const diagnostic of [false, true]) {
     const before = clone(h.stored[key]);
     h.c[diagnostic ? "getReplyDiagnosticRecords" : "getReplyHistoryRecords"] = async () => { entered.resolve(); await release.promise; return before || []; };
     const pending = diagnostic ? h.c.recordReplyDiagnosticHistory(h.c.buildReplyFailureRecord("ai_api_error", "late failure"))
-      : h.c.recordReplyHistory({ replyText: "late reply" });
+      : h.c.recordReplyHistory({ ok: true, mode: "post", verify: { ok: true }, replyText: "late reply" });
     await entered.promise; await h.stop(); release.resolve(); await pending;
     assert.deepEqual(h.stored[key], before); assertClean(h);
   });

@@ -102,7 +102,7 @@ const REPLY_HARD_BAN_PHRASES = [
 
 const MIN_REPLY_CHINESE_CHARS = 5;
 const MAX_REPLY_CHINESE_CHARS = 20;
-// One initial request plus five retries for fast, recoverable provider errors.
+// Fast, recoverable provider errors can retry within one generation budget.
 // A timeout gets exactly one delayed retry. Further retries can overlap with a
 // slow relay's in-flight request and cause duplicate paid calls.
 const MAX_AI_NORMAL_ATTEMPTS = 6;
@@ -154,6 +154,8 @@ async function ensureReplyBlacklistLoaded(force = false) {
 }
 
 async function generateLighthouseAIReply(aiConfig, tweet, options = {}) {
+  const timeout = Number(options.timeout) > 0 ? Number(options.timeout) : DEFAULT_AI_TIMEOUT_MS;
+  const deadlineAt = Date.now() + timeout;
   await ensureReplyBlacklistLoaded();
 
   const provider = normalizeProvider(aiConfig.provider);
@@ -174,12 +176,19 @@ async function generateLighthouseAIReply(aiConfig, tweet, options = {}) {
     apiUrl: aiConfig.apiUrl,
     model: aiConfig.model,
     signal: options.signal,
-    timeout: options.timeout || DEFAULT_AI_TIMEOUT_MS,
+    timeout,
+    deadlineAt,
     minChineseChars: normalizeReplyMinChineseChars(options.minChineseChars)
   });
   const diagnostics = replyResult?.diagnostics || [];
+  const expired = Date.now() >= deadlineAt;
+  if (expired && diagnostics.at(-1)?.reason !== "timeout") {
+    diagnostics.push(createReplyDiagnostic("生成总时限", "", "", {
+      reason: "timeout", error: `AI 请求超时：${timeout}ms（本单生成总时限）`, blacklistWords: []
+    }));
+  }
   const finalReplyText = replyResult?.replyText || "";
-  if (!finalReplyText) {
+  if (!finalReplyText || expired) {
     const error = new Error(describeAIReplyGenerationFailure(diagnostics));
     error.diagnostics = diagnostics;
     error.failureType = getAIReplyGenerationFailureType(diagnostics);
@@ -261,23 +270,31 @@ async function callAIWithSolaRetry(
 ) {
   if (options.signal?.aborted) throw new Error("任务已停止");
   const stage = multiCandidateMode ? `候选兜底（第${aiAttempt + 1}轮）` : `第${aiAttempt + 1}轮`;
+  const deadlineAt = options.deadlineAt ?? Infinity;
+  const deadlineError = () => new Error(`AI 请求超时：${options.timeout}ms（本单生成总时限）`);
   let rawReply = "";
   try {
-    rawReply = await callAIProvider(provider, apiKey, systemPrompt, tweetContent, options);
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) throw deadlineError();
+    const requestOptions = Number.isFinite(remaining) ? { ...options, timeout: Math.min(options.timeout, remaining) } : options;
+    rawReply = await callAIProvider(provider, apiKey, systemPrompt, tweetContent, requestOptions);
+    if (Date.now() >= deadlineAt) throw deadlineError();
   } catch (error) {
     if (options.signal?.aborted) throw new Error("任务已停止");
+    const expired = Date.now() >= deadlineAt;
+    if (expired) error = deadlineError();
     const timedOut = isAIRequestTimeoutError(error);
     diagnostics.push(createReplyDiagnostic(stage, "", "", {
       reason: timedOut ? "timeout" : "api_error",
       error: apiKey ? String(error?.message || error).split(apiKey).join("[REDACTED]") : String(error?.message || error),
       blacklistWords: []
     }));
-    if (error?.retryable === false || (error?.status && ![408, 409, 429].includes(error.status) && !(error.status >= 500 && error.status <= 599))) {
+    if (expired || error?.retryable === false || (error?.status && ![408, 409, 429].includes(error.status) && !(error.status >= 500 && error.status <= 599))) {
       return { replyText: "", diagnostics };
     }
     if (timedOut) {
       if (aiAttempt < MAX_AI_TIMEOUT_ATTEMPTS - 1) {
-        await delay(2000);
+        await delay(Math.min(2000, Math.max(0, deadlineAt - Date.now())));
         return callAIWithSolaRetry(
           provider,
           apiKey,
@@ -293,7 +310,7 @@ async function callAIWithSolaRetry(
       return { replyText: "", diagnostics };
     }
     if (aiAttempt < MAX_AI_NORMAL_ATTEMPTS - 1) {
-      await delay(800);
+      await delay(Math.min(800, Math.max(0, deadlineAt - Date.now())));
       return callAIWithSolaRetry(
         provider,
         apiKey,
@@ -396,7 +413,7 @@ async function retryAIReplyAfterValidation(
   const nextSystemPrompt = useCandidatePrompt
     ? buildBlacklistCandidatePrompt(systemPrompt, retryWords)
     : enhanceSystemPromptWithBlacklist(systemPrompt, retryWords);
-  await delay(500);
+  await delay(Math.min(500, Math.max(0, (options.deadlineAt ?? Infinity) - Date.now())));
   return callAIWithSolaRetry(
     provider,
     apiKey,
@@ -447,13 +464,7 @@ function normalizeCustomAIEndpoint(provider, input) {
 }
 
 function buildTweetContent(tweet) {
-  const parts = [];
-  if (tweet?.authorName || tweet?.authorHandle) {
-    parts.push(`Author: ${[tweet.authorName, tweet.authorHandle].filter(Boolean).join(" ")}`);
-  }
-  if (tweet?.text) parts.push(`Text: ${tweet.text}`);
-  if (tweet?.url) parts.push(`URL: ${tweet.url}`);
-  return parts.join("\n").trim();
+  return String(tweet?.text || "").trim();
 }
 
 function normalizeBlacklistCandidateText(text) {

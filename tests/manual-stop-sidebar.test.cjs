@@ -116,6 +116,17 @@ test('STOP suppresses a late START rejection instead of restoring an old error b
   assert.equal(h.statuses.some(s => s.text === 'OLD ERROR'), false);
 });
 
+test('an explicit new run clears the previous stop notice while its command is still pending', async () => {
+  const h = fixture(), reply = deferred();
+  h.onSend(message => message.type === 'START_RUN' ? reply.promise
+    : Promise.resolve({ ok: true, state: { stage: 'replying', running: true }, settings: {} }));
+  await h.c.stopRun();
+  assert.match(h.statuses.at(-1).text, /已停止/);
+  await h.c.startRun();
+  assert.equal(h.statuses.at(-1).text, '');
+  reply.resolve({ ok: true });
+});
+
 test('STOP cancels stage polling and a later new-run stage cannot complete the old step', async () => {
   const h = fixture(), stateReply = deferred();
   let reads = 0;
@@ -194,4 +205,15 @@ test('a manual queue taking over a pending START releases the full detection but
   assert.equal(h.messages.some(m => m.type === 'START_RUN'), false);
   assert.equal(h.c.commandQueueRunning, false);
   assert.equal(h.c.startBtn.disabled, false, 'the current queue must release the inherited start-button lock');
+});
+
+test('STOP tells the user when an unknown reply still protects an old order', async () => {
+  const h = fixture();
+  h.onSend(async message => message.type === 'STOP_RUN'
+    ? { ok: true, state: { stage: 'stopped', manuallyStopped: true, uncertainAction: { type: 'RUN_X_REPLY' } } }
+    : { ok: true, state: { stage: 'stopped' }, settings: {} });
+  await h.c.stopRun();
+  assert.match(h.statuses.at(-1).text, /保留.*订单/);
+  assert.doesNotMatch(h.statuses.at(-1).text, /已清空本轮运行数据/);
+  assert.equal(h.c.startBtn.disabled, false);
 });

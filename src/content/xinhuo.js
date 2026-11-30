@@ -1,6 +1,6 @@
 (function () {
   const SINGLETON_KEY = "__xinhuoTaskRunnerSingleton__";
-  const SCRIPT_VERSION = "0.1.51";
+  const SCRIPT_VERSION = "0.1.54";
   const contextRuntime = chrome.runtime;
   const previous = globalThis[SINGLETON_KEY];
   if (previous?.version === SCRIPT_VERSION && previous.isAlive?.()) return;
@@ -31,7 +31,8 @@
   function onMessage(message, _sender, sendResponse) {
     if (!isCurrentInstance()) return false;
     if (message?.type === "CHECK_XINHUO_CONTENT") {
-      sendResponse({ ok: true, version: SCRIPT_VERSION, claimProtocol: 1, ...inspectMarketplace(message.settings || {}) });
+      sendResponse({ ok: true, version: SCRIPT_VERSION, claimProtocol: 1,
+        documentStartedAt: globalThis.performance?.timeOrigin, ...inspectMarketplace(message.settings || {}) });
       return true;
     }
     if (message?.type === "CANCEL_XINHUO_RUN") {
@@ -510,7 +511,7 @@
       });
       if (!intent?.ok) {
         const error = new Error(intent?.error || "接单意图未保存，未点击接取");
-        error.failureType = "claim_guard_rejected";
+        error.failureType = intent?.failureType === "old_reply_protected" ? intent.failureType : "claim_guard_rejected";
         throw error;
       }
       assertActive(runId);
@@ -626,6 +627,38 @@
     if (!/^\/tasks\/[^/?#]+$/.test(location.pathname)) {
       throw new Error(`当前不是已接取的薪火订单详情：${location.pathname}`);
     }
+    if (task?.tweetUrl && getOfficialTweetMatch(task.tweetUrl) !== "matched") {
+      throw new Error("薪火详情的目标推文未加载或与当前订单不一致");
+    }
+  }
+
+  function getOfficialTweetMatch(expectedUrl) {
+    const tweetId = (value) => {
+      try {
+        const url = new URL(String(value || ""));
+        if (url.protocol !== "https:" || !["x.com", "twitter.com"].includes(url.hostname)
+            || url.port || url.username || url.password) return "";
+        return url.pathname.match(/^\/[A-Za-z0-9_]+\/status\/([0-9]+)(?:\/(?:photo|video)\/[1-9][0-9]*)?\/?$/)?.[1] || "";
+      } catch (_) { return ""; }
+    };
+    const expectedId = tweetId(expectedUrl);
+    if (!expectedId) return "different";
+    const detail = document.querySelector("main.task-detail-page") || document.querySelector("main");
+    const targets = new Set(Array.from(detail?.querySelectorAll("a[href]") || [])
+      .filter(isOfficialElementVisible).map((link) => tweetId(link.href)).filter(Boolean));
+    if (!targets.size) return "missing";
+    return targets.size === 1 && targets.has(expectedId) ? "matched" : "different";
+  }
+
+  function isOfficialElementVisible(element) {
+    if (!element) return false;
+    for (let node = element; node; node = node.parentElement) {
+      const rect = node.getBoundingClientRect?.();
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+      if (node.hidden || node.getAttribute?.("aria-hidden") === "true" || (rect && (rect.width <= 0 || rect.height <= 0))
+          || style?.display === "none" || /^(hidden|collapse)$/.test(style?.visibility || "") || style?.opacity === "0") return false;
+    }
+    return true;
   }
 
   async function submitVerification(settings, task = {}) {
@@ -634,7 +667,9 @@
     assertCurrentClaimedTask(task);
     const taskPath = location.pathname;
     const existingState = getSubmissionState();
-    if (existingState) return { ok: true, alreadySubmitted: true, state: existingState.kind, final: existingState.final, message: existingState.message };
+    if (existingState?.kind === "unknown") throw new Error("薪火核验状态有冲突或结果不明，未重复提交");
+    if (existingState) return { ok: true, alreadySubmitted: true, state: existingState.kind, final: existingState.final,
+      success: existingState.success, evidence: buildSubmissionEvidence(task, existingState), message: existingState.message };
     const button = findVerificationButton();
     if (!button) throw new Error("薪火详情未找到“提交并使用 X API 核验”按钮");
     button.scrollIntoView({ block: "center", inline: "nearest" });
@@ -653,7 +688,9 @@
     assertActive(runId);
     assertCurrentClaimedTask(task);
     const existingState = getSubmissionState();
-    if (existingState) return { ok: true, alreadySubmitted: true, state: existingState.kind, final: existingState.final, message: existingState.message };
+    if (existingState?.kind === "unknown") throw new Error("薪火核验状态有冲突或结果不明，未重复提交");
+    if (existingState) return { ok: true, alreadySubmitted: true, state: existingState.kind, final: existingState.final,
+      success: existingState.success, evidence: buildSubmissionEvidence(task, existingState), message: existingState.message };
     const submit = await submitVerification(settings, task);
     assertActive(runId);
     const result = await waitForSubmissionResult(settings, task);
@@ -665,13 +702,13 @@
     const runId = activeRunId;
     assertCurrentClaimedTask(task);
     const timeoutMs = Math.max(15000, Number(settings.lockSeatTimeoutMs) || 60000);
-    await waitFor(() => {
+    const state = await waitFor(() => {
       assertActive(runId);
       assertCurrentClaimedTask(task);
-      return getSubmissionState();
+      const status = getSubmissionState();
+      return status?.kind === "unknown" ? null : status;
     }, timeoutMs, "薪火未显示任务已提交、待复核或核验成功状态");
     assertActive(runId);
-    const state = getSubmissionState();
     return {
       ok: true,
       state: state.kind,
@@ -692,67 +729,31 @@
         || paths.some((value) => value !== paths[0]) || location.pathname !== paths[0]) {
       return unknown("订单详情身份不匹配，保留原订单");
     }
-    const tweetIdentity = (value) => {
-      try {
-        const url = new URL(String(value || ""));
-        if (url.protocol !== "https:" || !["x.com", "twitter.com"].includes(url.hostname)
-            || url.port || url.username || url.password) return "";
-        return url.pathname.match(/^\/[A-Za-z0-9_]+\/status\/([0-9]+)(?:\/(?:photo|video)\/[1-9][0-9]*)?\/?$/)?.[1] || "";
-      } catch (_) { return ""; }
-    };
-    const expectedTweet = tweetIdentity(expectedTask.tweetUrl);
-    if (!expectedTweet) return unknown("缺少明确目标推文，不能确认原订单状态");
-    const visible = (element) => {
-      if (!element) return false;
-      for (let node = element; node; node = node.parentElement) {
-        const rect = node.getBoundingClientRect();
-        const style = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
-        if (node.hidden || node.getAttribute("aria-hidden") === "true" || rect.width <= 0 || rect.height <= 0
-            || style?.display === "none" || /^(hidden|collapse)$/.test(style?.visibility || "")
-            || style?.opacity === "0") return false;
-      }
-      return true;
-    };
-    const panels = Array.from(document.querySelectorAll("aside.reward-panel, [data-task-reward-panel], [data-reward-panel]")).filter(visible);
+    const panels = Array.from(document.querySelectorAll("aside.reward-panel, [data-task-reward-panel], [data-reward-panel]")).filter(isOfficialElementVisible);
     if (panels.length > 1) return unknown("存在多个订单面板，不能确认领取状态");
-    const detail = document.querySelector("main.task-detail-page") || document.querySelector("main");
-    const targets = new Set(Array.from(detail?.querySelectorAll("a[href]") || [])
-      .filter(visible).map((link) => tweetIdentity(link.href)).filter(Boolean));
-    if (targets.size > 1 || (targets.size && !targets.has(expectedTweet))) return unknown("订单目标推文身份不匹配");
+    const targetMatch = getOfficialTweetMatch(expectedTask.tweetUrl);
+    if (targetMatch === "different") return unknown("订单目标推文身份不匹配");
     if (!["complete", "interactive"].includes(document.readyState)) return unknown("订单页面尚未加载完成", true);
     if (!panels.length) return unknown("订单面板尚未加载", true);
     const panel = panels[0];
-    const nodes = [panel, ...panel.querySelectorAll("*")].filter(visible);
+    const nodes = [panel, ...panel.querySelectorAll("*")].filter(isOfficialElementVisible);
     if (nodes.some((node) => node.getAttribute("aria-busy") === "true"
         || /加载中|正在加载|载入中/.test(normalize(node.innerText || "")))) {
       return unknown("订单面板仍在加载，保留原订单", true);
     }
-    if (targets.size !== 1) return unknown("订单目标推文尚未加载，不能确认原订单");
-
-    const values = [...new Set(nodes.map((node) => normalize(node.innerText || "")).filter((value) => value && value.length <= 160))];
-    const states = new Map();
-    for (const value of values) {
-      if (/^(?:订单已取消|任务已取消|任务已过期|订单已过期|任务已失效|任务已超时取消，名额已释放)[。！!]?$/u.test(value)) {
-        states.set("failed", { kind: "failed", final: true, success: false, message: `薪火状态已更新：${value}` });
-      } else if (/^已提交，等待平台核验(?:；未能确认将转人工复核)?[。！!]?$/u.test(value)) {
-        states.set("claimed", { kind: "pending", final: false, message: `薪火状态已更新：${value}` });
-      } else {
-        const state = getSubmissionState(value);
-        if (state) states.set(state.kind === "confirmed" ? "completed" : state.kind === "pending" ? "claimed" : "unknown", state);
-      }
-    }
-    const buttons = Array.from(panel.querySelectorAll("button, [role=\"button\"]")).filter(visible);
+    if (targetMatch !== "matched") return unknown("订单目标推文尚未加载，不能确认原订单");
+    const officialState = getSubmissionState();
+    const buttons = Array.from(panel.querySelectorAll("button, [role=\"button\"]")).filter(isOfficialElementVisible);
     const active = buttons.some((button) => /^(?:提交并使用 X API 核验|放弃订单)$/.test(normalize(button.innerText || "")));
     const unclaimed = buttons.some((button) => /^接取(?:评论(?:\+点赞)?|点赞|互动)?任务$/.test(normalize(button.innerText || ""))
       && !button.disabled && button.getAttribute("aria-disabled") !== "true");
-    if (states.size > 1 || states.has("unknown") || (unclaimed && (active || states.size))
-        || (active && (states.has("completed") || states.has("failed")))) {
+    if (officialState?.kind === "unknown" || (unclaimed && active)) {
       return unknown("订单控件与官方状态尚不一致，保留原订单");
     }
-    const inspectionState = states.keys().next().value || (active ? "claimed" : unclaimed ? "unclaimed" : "unknown");
+    const inspectionState = ({ confirmed: "completed", pending: "claimed", failed: "failed" })[officialState?.kind]
+      || (active ? "claimed" : unclaimed ? "unclaimed" : "unknown");
     if (inspectionState === "unknown") return unknown("官网未给出明确领取状态，缺少控件或席位汇总不能证明未接单");
     const claimed = inspectionState === "claimed" || inspectionState === "completed";
-    const officialState = states.get(inspectionState) || null;
     return {
       ok: true,
       inspectionState,
@@ -783,29 +784,36 @@
     return state?.message || "";
   }
 
-  function getSubmissionState(text = "") {
-    const values = (text || getCurrentTaskDetailText()).split("\n").map(normalize);
+  function getSubmissionState(text = "", { strict = !text } = {}) {
+    const values = (text || (typeof getCurrentTaskDetailText === "function" ? getCurrentTaskDetailText({ includeControls: true }) : "")).split("\n").map(normalize);
+    const states = new Map();
+    const ambiguous = { kind: "unknown", final: false, message: "薪火核验状态不明或有冲突" };
     for (const value of values) {
       if (/^(?:核验成功|任务通过|奖励已到账|已到账奖励|该任务已完成|任务核验已通过，奖励已结算)[。！!]?$/u.test(value)) {
-        return { kind: "confirmed", final: true, success: true, message: `薪火状态已更新：${value}` };
+        states.set("confirmed", { kind: "confirmed", final: true, success: true, message: `薪火状态已更新：${value}` });
+      } else if (/^(?:待复核|审核中|核验中|提交成功|已提交任务|任务已提交|提交完成|平台处理中|任务核验已提交，等待平台处理|任务已提交，等待系统按计划核验|自动核验未能确认，现已转人工复核|X API 补验已结束，未能自动确认，现已转人工复核|已提交，等待平台核验(?:；未能确认将转人工复核)?)[。！!]?$/u.test(value)) {
+        states.set("pending", { kind: "pending", final: false, message: `薪火状态已更新：${value}` });
+      } else if (/^(?:订单已取消|任务已取消|任务已过期|订单已过期|任务已失效|任务已超时取消，名额已释放)[。！!]?$/u.test(value)) {
+        states.set("failed", { kind: "failed", final: true, success: false, message: `薪火状态已更新：${value}` });
+      } else if (/^(?:核验失败|任务未通过|任务失败)[。！!]?$/u.test(value)) {
+        states.set("unknown", strict ? ambiguous : { kind: "failed", final: true, success: false, message: `薪火状态已更新：${value}` });
+      } else if (value === "存在多个订单面板") {
+        states.set("unknown", ambiguous);
       }
     }
-    for (const value of values) {
-      if (/^(?:待复核|审核中|核验中|提交成功|已提交任务|任务已提交|提交完成|平台处理中|任务核验已提交，等待平台处理|任务已提交，等待系统按计划核验|自动核验未能确认，现已转人工复核|X API 补验已结束，未能自动确认，现已转人工复核)[。！!]?$/u.test(value)) {
-        return { kind: "pending", final: false, message: `薪火状态已更新：${value}` };
-      }
-    }
-    for (const value of values) {
-      if (/^(?:核验失败|任务未通过|任务失败|订单已取消|任务已取消|任务已过期|订单已过期|任务已失效)[。！!]?$/u.test(value)) {
-        return { kind: "failed", final: true, success: false, message: `薪火状态已更新：${value}` };
-      }
-    }
-    return null;
+    const state = states.values().next().value || null;
+    const contradictoryControl = strict && state && (values.includes("订单控件：可接取")
+      || (state.final && values.includes("订单控件：进行中")));
+    return states.size > 1 || contradictoryControl ? ambiguous : state;
   }
 
   function findVerificationButton() {
-    return Array.from(document.querySelectorAll("button, [role=\"button\"]"))
-      .find((node) => /提交并使用 X API 核验/.test(normalize(node.innerText || "")) && !node.disabled) || null;
+    const panels = Array.from(document.querySelectorAll("aside.reward-panel, [data-task-reward-panel], [data-reward-panel]")).filter(isOfficialElementVisible);
+    if (panels.length !== 1) return null;
+    const buttons = Array.from(panels[0].querySelectorAll("button, [role=\"button\"]"))
+      .filter((node) => isOfficialElementVisible(node) && normalize(node.innerText || "") === "提交并使用 X API 核验"
+        && !node.disabled && node.getAttribute("aria-disabled") !== "true");
+    return buttons.length === 1 ? buttons[0] : null;
   }
 
   function hasVerificationBeenSubmitted(taskPath) {
@@ -815,16 +823,37 @@
     return !findVerificationButton() && /已提交任务|任务已提交|提交完成|平台处理中/.test(text);
   }
 
-  function getCurrentTaskDetailText() {
+  function getCurrentTaskDetailText({ includeControls = false } = {}) {
     if (!/^\/tasks\/[^/?#]+$/.test(location.pathname)) return "";
-    const panel = document.querySelector("aside.reward-panel, [data-task-reward-panel], [data-reward-panel]");
+    const selector = "aside.reward-panel, [data-task-reward-panel], [data-reward-panel]";
+    const visible = typeof isOfficialElementVisible === "function" ? isOfficialElementVisible : (element) => {
+      for (let node = element; node; node = node.parentElement) {
+        const rect = node.getBoundingClientRect?.();
+        const style = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+        if (node.hidden || node.getAttribute?.("aria-hidden") === "true" || (rect && (rect.width <= 0 || rect.height <= 0))
+            || style?.display === "none" || /^(hidden|collapse)$/.test(style?.visibility || "") || style?.opacity === "0") return false;
+      }
+      return true;
+    };
+    const panels = Array.from(document.querySelectorAll?.(selector) ?? [document.querySelector(selector)].filter(Boolean)).filter(visible);
+    if (panels.length > 1) return "存在多个订单面板";
+    const panel = panels[0];
     if (!panel) return "";
-    return Array.from(panel.querySelectorAll(".reward-label,.message,.reviewing,.approved,.rejected,[role='status'],p,span,div"))
-      .filter((node) => node.getBoundingClientRect().width > 0 && node.getBoundingClientRect().height > 0)
+    const values = Array.from(panel.querySelectorAll(".reward-label,.message,.reviewing,.approved,.rejected,[role='status'],p,span,div"))
+      .filter(visible)
       .map((node) => normalize(node.innerText || ""))
       .filter((text) => text && text.length <= 160)
-      .filter((text, index, values) => values.indexOf(text) === index)
-      .join("\n");
+      .filter((text, index, values) => values.indexOf(text) === index);
+    if (includeControls) {
+      const buttons = Array.from(panel.querySelectorAll("button, [role=\"button\"]")).filter(visible);
+      for (const button of buttons) {
+        const label = normalize(button.innerText || "");
+        if (/^(?:提交并使用 X API 核验|放弃订单)$/.test(label)) values.push("订单控件：进行中");
+        if (/^接取(?:评论(?:\+点赞)?|点赞|互动)?任务$/.test(label)
+            && !button.disabled && button.getAttribute?.("aria-disabled") !== "true") values.push("订单控件：可接取");
+      }
+    }
+    return values.join("\n");
   }
 
   function findClaimButton() {

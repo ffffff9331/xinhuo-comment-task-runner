@@ -31,7 +31,7 @@ function harness(kind, overrides = {}) {
   const api = kind === "x" ? `{
     seed(runId) { activeRunId=runId; activeTargetUrl=${JSON.stringify(TWEET)}; },
     read() { return { runId:activeRunId, target:activeTargetUrl, key:activeStepKey, name:activeStepName, started:activeStepStartedAt, cache:stepResults.size, lock:globalThis[RUN_LOCK_KEY] }; },
-    execute: executeXStep, runReply, clickElement, openReplyComposer, fillReplyText, activateReplyInput,
+    execute: executeXStep, runReply, clickElement, clickPostButtonAndVerify, openReplyComposer, fillReplyText, activateReplyInput,
     clearReplyBoxIfNeeded, pasteTextLikeUser, setReplyComposerTextNatively, insertReplyTextViaCharacterPaste,
     detectExistingReplyBeforeWriting, completeTaskWidgetLifecycle, assertActiveRun,
     replace() { globalThis[SINGLETON_KEY] = { active:true, instanceId:"replacement" }; }
@@ -162,6 +162,76 @@ test("X normal explicit run executes once and duplicate message shares its promi
   const hold=deferred(); let actions=0; const p=harness("x",{runReply:()=>{actions++;return hold.promise;}});
   const first=p.send(xMessage()); const duplicate=p.send(xMessage()); await flush(); assert.equal(actions,1);
   hold.resolve({ok:true}); assert.equal((await first).ok,true); assert.equal((await duplicate).ok,true);
+});
+
+test("an X tab waking after the reply deadline cannot click the reply control", async () => {
+  let now = 1000;
+  const pause = deferred(), entered = deferred();
+  const p = harness("x", {
+    runReply: async () => { await p.api.clickElement(p.node); return { ok: true }; },
+    randomClickDelay: () => { entered.resolve(); return pause.promise; }
+  });
+  p.c.Date = class extends Date { static now() { return now; } };
+  const pending = p.send({ ...xMessage(), deadlineAt: 2000 });
+  await entered.promise;
+  now = 2000;
+  pause.resolve();
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.match(result.message, /超时/);
+  assert.equal(p.calls.clicks, 0);
+});
+
+for (const boundary of ["scroll", "click throwing"]) {
+  test(`X does not dispatch another click when ${boundary} crosses the reply deadline`, async () => {
+    let now = 1000;
+    const p = harness("x", {
+      runReply: async () => { await p.api.clickElement(p.node, { randomDelay: false }); return { ok: true }; }
+    });
+    p.c.Date = class extends Date { static now() { return now; } };
+    p.c.MouseEvent = class {};
+    if (boundary === "scroll") p.node.scrollIntoView = () => { now = 2000; };
+    else p.node.click = () => { now = 2000; throw new Error("click did not return"); };
+    const result = await p.send({ ...xMessage(), deadlineAt: 2000 });
+    assert.match(result.message, /超时/);
+    assert.equal(p.calls.clicks + p.calls.actions, 0);
+  });
+}
+
+test("an unanswered Sola reply request cannot fall through to native posting", async () => {
+  let timeOut, native = 0;
+  const bridgePosted = deferred();
+  const p = harness("x", {
+    waitForPageReady: async () => {}, assertNotLoginWall: () => {}, scrapeCurrentTweet: () => ({ url: TWEET }),
+    simulateReadingBeforeReply: async () => {}, inferTaskActions: () => ({ needsComment: true }),
+    detectExistingReplyBeforeWriting: async () => ({ replied: false }),
+    openReplyComposer: async () => { native++; }, fillReplyText: async () => {},
+    clickPostButtonAndVerify: async () => { native++; return { ok: true }; }
+  });
+  p.c.window = { addEventListener() {}, removeEventListener() {},
+    postMessage(message) { bridgePosted.resolve(message); } };
+  p.c.setTimeout = callback => { timeOut = callback; return 1; };
+  const deadlineAt = Date.now() + 240000;
+  const action = p.send({ ...xMessage(), deadlineAt, settings: { replyProvider: "sola_bridge", actionDelayMs: 1000 } });
+  const request = await bridgePosted.promise;
+  timeOut();
+  assert.equal((await action).uncertain, true);
+  assert.equal(native, 0);
+  assert.equal(request.deadlineAt, deadlineAt);
+});
+
+test("native Send without confirmation is reported as uncertain instead of a retryable failure", async () => {
+  const p = harness("x", {
+    runReply: () => p.api.clickPostButtonAndVerify({}),
+    hasAccountRestrictionBanner: () => false,
+    findReplyBox: async () => p.node,
+    waitForReplySendButtonReady: async () => ({ ok: true, button: p.node }),
+    randomClickDelay: async () => {},
+    waitForReplySuccess: async () => ({ ok: false, reason: "timeout", draftState: { hasDraft: true } })
+  });
+  const result = await p.send({ ...xMessage(), deadlineAt: Date.now() + 240000 });
+  assert.equal(p.calls.clicks, 1);
+  assert.equal(result.uncertain, true);
 });
 
 test("X reset clears runtime, cache and actual active lock despite a mismatched supplied run", async () => {

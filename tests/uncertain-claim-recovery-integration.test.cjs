@@ -77,11 +77,12 @@ function contentPage(kind = "unclaimed", options = {}) {
   ]);
   const body = new Node("body", "", {}, [main]);
   const html = new Node("html", "", {}, [body]);
-  const location = { origin: ORIGIN, pathname: options.path || TASK_PATH,
-    href: ORIGIN + (options.path || TASK_PATH) };
+  const initialUrl = new URL(options.path || TASK_PATH, ORIGIN);
+  const location = { origin: ORIGIN, pathname: initialUrl.pathname, href: initialUrl.href };
   const listeners = new Set();
   const context = vm.createContext({ console, URL, AbortController, setTimeout, clearTimeout,
-    HTMLElement: Node, Element: Node, location, window: { addEventListener() {} },
+    HTMLElement: Node, Element: Node, location,
+    performance: { timeOrigin: options.loadedAt ?? Date.now() }, window: { addEventListener() {} },
     document: { readyState: "complete", body, documentElement: html,
       querySelector: selector => html.querySelector(selector), querySelectorAll: selector => html.querySelectorAll(selector) },
     getComputedStyle: node => ({ display: node.hidden ? "none" : "block", visibility: "visible", opacity: "1" }),
@@ -166,7 +167,10 @@ async function worker(t, options = {}) {
           await hooks.cancel?.(message);
           return page.send(message);
         }
-        if (message.type === "CHECK_XINHUO_CONTENT") return page.send(message);
+        if (message.type === "CHECK_XINHUO_CONTENT") {
+          const receipt = await page.send(message);
+          return hooks.marketplace ? hooks.marketplace(receipt) : receipt;
+        }
         if (message.type === "DEBUG_XINHUO_CLAIM_CURRENT_TASK") {
           const receipt = await page.send(message);
           return hooks.claimReceipt ? hooks.claimReceipt(receipt, message) : receipt;
@@ -212,6 +216,10 @@ async function worker(t, options = {}) {
     flush: async () => { await vm.runInContext("runtimeStateWriteTail", context); await new Promise(resolve => setImmediate(resolve)); },
     untilScan: () => Promise.race([start(), scanned.promise]),
     scanSignal: scanned.promise, oldIntent: state().uncertainAction,
+    navigateFixture(path) {
+      page.location.href = tab.url = ORIGIN + path;
+      page.location.pathname = new URL(tab.url).pathname;
+    },
   };
 }
 
@@ -280,6 +288,129 @@ for (const variant of ["wrong tweet", "wrong path", "wrong window", "missing twe
   assert.equal(w.scans.length, 0);
   if (variant === "wrong tweet") assert.ok(w.mutations.every(mutation => mutation.type === "reload") && w.mutations.length <= 1);
   else assert.equal(w.mutations.length, 0);
+});
+
+for (const kind of ["completed", "claimed", "unclaimed"]) test(`missing X reply receipt: ${kind} same-order evidence controls restart`, async t => {
+  const w = await worker(t, {
+    type: "RUN_X_REPLY", kind, task: { claimed: true },
+    intent: { protocol: 1, tabId: 19, deadlineAt: Date.now() - 1000 }
+  });
+  if (kind === "completed") {
+    assert.equal((await w.untilScan()).scan, true);
+    assert.ok(w.writes.some(write => write[STATE_KEY]?.runId === OLD_RUN && !write[STATE_KEY].uncertainAction));
+    assert.equal(w.state().uncertainAction, undefined);
+  } else {
+    assert.equal((await w.start()).ok, false);
+    assert.equal(w.state().uncertainAction, w.oldIntent);
+    assert.equal(w.scans.length, 0);
+  }
+  assert.deepEqual(w.sent.map(message => message.type).filter(type => type !== "CHECK_XINHUO_CONTENT" && type !== "XINHUO_SELECT_AND_CLAIM"), [INSPECT]);
+  assert.ok(w.mutations.every(mutation => mutation.type !== "reload"));
+});
+
+async function stoppedReplyAtMarketplace(t, summary, options = {}) {
+  const deadlineAt = Date.now() + (options.inFlight ? 60000 : -1000);
+  const savedTask = { platform: "xinhuo", taskKey: TASK_PATH, detailPath: TASK_PATH, tweetUrl: TARGET, claimed: true };
+  const w = await worker(t, {
+    kind: "unclaimed", page: { path: "/tasks?tab=ongoing", loadedAt: options.stale ? deadlineAt - 1 : undefined }, restore: true,
+    stored: { [STATE_KEY]: { runId: "stopped-run", windowId: 1, xinhuoTabId: 11, manuallyStopped: true,
+      uncertainAction: { type: "RUN_X_REPLY", protocol: 1, tabId: 19, runId: OLD_RUN,
+        taskKey: TASK_PATH, task: savedTask, deadlineAt } } }
+  });
+  const main = w.page.body.querySelector("main");
+  main.children = [];
+  main.text = summary;
+  return w;
+}
+
+const IDLE_MARKETPLACE = "当前等级 E 普通进行中 0 待复核 0 验证中 0 进行中 0";
+
+test("manual START after STOP and old reply expiry recovers from the idle official page without replaying the old task", async t => {
+  const w = await stoppedReplyAtMarketplace(t, IDLE_MARKETPLACE);
+  const result = await w.untilScan();
+  assert.equal(result.scan, true, result.error);
+  assert.equal(w.state().manuallyStopped, undefined);
+  assert.equal(w.state().uncertainAction, undefined);
+  const scanIndex = w.sent.findIndex(message => message.type === "XINHUO_SELECT_AND_CLAIM");
+  assert.ok(w.sent.slice(0, scanIndex).some(message => message.type === "CHECK_XINHUO_CONTENT"));
+  const exclusions = w.sent[scanIndex].attemptedTaskRecords.map(record => record.key);
+  assert.deepEqual(exclusions.sort(), [TASK_PATH, "https://x.com/i/status/1234567890123456789"].sort());
+  assert.ok(!w.sent.some(message => [INSPECT, "RUN_X_REPLY", "COMPLETE_X_TASK_WIDGET"].includes(message.type)));
+});
+
+for (const [name, summary, error] of [
+  ["ongoing", IDLE_MARKETPLACE.replace("普通进行中 0", "普通进行中 1"), /未决订单/],
+  ["review", IDLE_MARKETPLACE.replace("待复核 0", "待复核 1"), /未决订单/],
+  ["verifying", IDLE_MARKETPLACE.replace("验证中 0", "验证中 1"), /未决订单/],
+  ["unloaded account", IDLE_MARKETPLACE.replace("等级 E", "等级 --"), /尚未加载/]
+]) test(`manual START after STOP retains reply protection when the official page shows ${name}`, async t => {
+  const w = await stoppedReplyAtMarketplace(t, summary);
+  const result = await w.untilScan();
+  assert.equal(result.ok, false);
+  assert.match(result.error, error);
+  assertPreserved(w);
+});
+
+test("a marketplace document loaded before the old reply expired cannot clear protection from stale zeroes", async t => {
+  const w = await stoppedReplyAtMarketplace(t, IDLE_MARKETPLACE, { stale: true });
+  const result = await w.untilScan();
+  assert.equal(result.ok, false);
+  assert.match(result.error, /刷新/);
+  assertPreserved(w);
+});
+
+test("manual START keeps the recovered order and X target excluded across STOP and worker restart", async t => {
+  const original = await stoppedReplyAtMarketplace(t, IDLE_MARKETPLACE);
+  assert.equal((await original.untilScan()).scan, true);
+  assert.equal((await original.send({ type: "STOP_RUN" })).ok, true);
+  await original.flush();
+  const restored = await worker(t, { restore: true, stored: original.stored, page: { path: "/tasks" } });
+  assert.equal((await restored.untilScan()).scan, true);
+  const scan = restored.sent.find(message => message.type === "XINHUO_SELECT_AND_CLAIM");
+  const activeInFiveMinutes = scan.attemptedTaskRecords.filter(record => record.expiresAt > Date.now() + 300000);
+  assert.ok(activeInFiveMinutes.some(record => record.key === TASK_PATH), "old order stays excluded during later scans");
+  const detailPath = "/tasks/new-offer-for-old-tweet";
+  restored.navigateFixture(detailPath);
+  const receipt = await restored.send({ type: "XINHUO_CLAIM_INTENT", runId: restored.state().runId,
+    task: { taskKey: detailPath, detailPath, tweetUrl: "https://twitter.com/renamed/status/1234567890123456789" }
+  }, { id: "fixture", tab: { id: 11, windowId: 1 }, frameId: 0, url: ORIGIN + detailPath });
+  assert.equal(receipt.ok, false, "an alias of the old X target cannot reach a claim click");
+  assert.equal(receipt.failureType, "old_reply_protected");
+  assert.equal(restored.state().uncertainAction, undefined, "a skipped offer did not create a second claim intent");
+  const newTask = { taskKey: detailPath, detailPath, tweetUrl: OTHER_TARGET };
+  const newOffer = await restored.send({ type: "XINHUO_CLAIM_INTENT", runId: restored.state().runId, task: newTask },
+    { id: "fixture", tab: { id: 11, windowId: 1 }, frameId: 0, url: ORIGIN + detailPath });
+  assert.equal(newOffer.ok, true, newOffer.error);
+});
+
+test("the idle official page cannot override the old reply deadline or auto-restart a manual STOP", async t => {
+  const w = await stoppedReplyAtMarketplace(t, IDLE_MARKETPLACE, { inFlight: true });
+  assert.equal((await w.context.startXinhuoRun(1, { automatic: true })).cancelled, true);
+  assert.match((await w.untilScan()).error, /旧 X 回复指令尚未过期/);
+  assertPreserved(w);
+  assert.equal(w.sent.length, 0);
+});
+
+test("a second STOP wins over an in-flight idle official page receipt", async t => {
+  const w = await stoppedReplyAtMarketplace(t, IDLE_MARKETPLACE);
+  const entered = deferred(), release = deferred();
+  w.hooks.marketplace = async receipt => {
+    entered.resolve(true);
+    await release.promise;
+    return receipt;
+  };
+  const starting = w.start();
+  const reading = await Promise.race([entered.promise, starting.then(() => false)]);
+  if (reading) {
+    await w.send({ type: "STOP_RUN" });
+    release.resolve();
+  }
+  assert.equal(reading, true, "START should await read-only official evidence");
+  assert.equal((await starting).cancelled, true);
+  assert.equal(w.state().manuallyStopped, true);
+  assert.equal(w.state().uncertainAction.taskKey, TASK_PATH);
+  assert.equal(w.scans.length, 0);
+  assert.equal(w.mutations.length, 0);
 });
 
 test("a cancelled content run can still supply a read-only terminal receipt", async t => {

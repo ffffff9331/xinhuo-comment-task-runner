@@ -2,7 +2,7 @@
   // Keep Xinhuo page state namespaced so another X extension cannot replace it.
   const SINGLETON_KEY = "__xinhuoCommentTaskRunnerXSingleton__";
   const RUN_LOCK_KEY = "__xinhuoCommentTaskRunnerXRunLock__";
-  const SCRIPT_VERSION = "0.1.51";
+  const SCRIPT_VERSION = "0.1.54";
   const INSTANCE_ID = `x-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const RESERVED_X_HANDLE_SLUGS = new Set(["home", "explore", "notifications", "messages", "jobs", "i", "settings"]);
   const existingSingleton = globalThis[SINGLETON_KEY];
@@ -26,6 +26,8 @@
   let activeRunId = "";
   let activeStepName = "";
   let activeStepStartedAt = 0;
+  let replyComposer = null;
+  let priorReplyComposers = null;
   const cancelledRunIds = new Set();
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -39,6 +41,9 @@
         activeStepKey = "";
         activeStepName = "";
         activeStepStartedAt = 0;
+        replyComposer = null;
+        priorReplyComposers = null;
+        delete globalThis[SINGLETON_KEY].replyDeadlineAt;
         stepResults.clear();
         if (globalThis[RUN_LOCK_KEY]?.instanceId === INSTANCE_ID) delete globalThis[RUN_LOCK_KEY];
       } else if (!message.runId || message.runId === activeRunId) {
@@ -80,7 +85,10 @@
     activeRunId = message.runId;
     globalThis[RUN_LOCK_KEY] = { active: true, runId: message.runId, instanceId: INSTANCE_ID };
     activeStepName = step;
-    activeStepStartedAt = Date.now();
+    activeStepStartedAt = 0;
+    if (step === "RUN_X_REPLY" && Number.isFinite(message.deadlineAt)) {
+      globalThis[SINGLETON_KEY].replyDeadlineAt = message.deadlineAt;
+    }
     const promise = Promise.resolve().then(() => {
       assertActiveRun(message.runId);
       return action();
@@ -88,12 +96,16 @@
       assertActiveRun(message.runId);
       return result;
     })
-      .catch((error) => ({ ok: false, message: error.message || String(error), failureType: error.failureType || "" }))
+      .catch((error) => ({ ok: false, message: error.message || String(error), failureType: error.failureType || "",
+        ...(error.uncertain ? { uncertain: true } : {}) }))
       .finally(() => {
         if (activeStepKey === key) {
           activeStepKey = "";
           activeStepName = "";
           activeStepStartedAt = 0;
+          replyComposer = null;
+          priorReplyComposers = null;
+          delete globalThis[SINGLETON_KEY].replyDeadlineAt;
         }
         if (globalThis[RUN_LOCK_KEY]?.instanceId === INSTANCE_ID && globalThis[RUN_LOCK_KEY].runId === message.runId) {
           globalThis[RUN_LOCK_KEY].active = false;
@@ -114,6 +126,9 @@
     assertActiveRun(runId);
 
     const taskActions = inferTaskActions(task);
+    if (!taskActions.needsComment && !taskActions.needsLike && !taskActions.needsFollow) {
+      return { ok: false, message: "未识别出本单的 X 动作，未继续" };
+    }
     const followResult = taskActions.needsFollow
       ? await followCurrentTweetAuthorIfNeeded(settings)
       : { ok: true, status: "not_required", message: "当前任务不要求关注" };
@@ -132,6 +147,7 @@
       ? await likeCurrentTweetIfNeeded(settings)
       : { ok: true, status: "not_required", message: "当前任务不要求点赞" };
     assertActiveRun(runId);
+    if (!likeResult.ok) return { ok: false, mode: "like", message: likeResult.message, tweet, like: likeResult };
     if (!taskActions.needsComment) {
       assertActiveRun(runId);
       return {
@@ -163,11 +179,11 @@
     }
 
     const replyText = aiResponse.replyText;
-    if (settings.replyProvider === "sola_bridge") {
+    if (settings.replyProvider === "sola_bridge" && settings.replyMode !== "fill") {
       assertActiveRun(runId);
       const bridged = await trySolaBridge({ ...(task || {}), replyText, tweet }, settings);
       assertActiveRun(runId);
-      if (bridged.ok) return { ...bridged, replyText, tweet };
+      return bridged.ok ? { ...bridged, replyText, tweet } : bridged;
     }
 
     assertActiveRun(runId);
@@ -240,13 +256,13 @@
 
     const hasRequirements = requirementText.includes("停留时长") && /(当前任务|要完成)/.test(requirementText);
     const needsComment = hasRequirements
-      ? /要完成[\s\S]{0,100}(评论|回复)/.test(requirementText)
+      ? declaredComment || /要完成[\s\S]{0,100}(评论|回复)/.test(requirementText)
       : (declaredComment || (!declaredLike && !declaredFollow));
     const needsLike = hasRequirements
-      ? /要完成[\s\S]{0,100}(点赞|喜欢|like)/i.test(requirementText)
+      ? declaredLike || /要完成[\s\S]{0,100}(点赞|喜欢|like)/i.test(requirementText)
       : declaredLike;
     const needsFollow = hasRequirements
-      ? /要完成[\s\S]{0,100}(关注|follow)/i.test(requirementText)
+      ? declaredFollow || /要完成[\s\S]{0,100}(关注|follow)/i.test(requirementText)
       : declaredFollow;
 
     return { needsComment, needsLike, needsFollow, requirementText, source: hasRequirements ? "x_widget" : "task_type" };
@@ -346,7 +362,7 @@
         : (widgetControlText
           ? `薪火 X 任务组件未识别提交按钮，当前控件：${widgetControlText}`
           : "已检测到薪火 X 任务组件，但未找到可点击的提交任务按钮"));
-    return { ok: false, message: `X 任务闭环超时：${reason}${submitText ? `：${submitText}` : ""}` };
+    return { ok: false, submissionAttempted: false, message: `X 任务闭环超时：${reason}${submitText ? `：${submitText}` : ""}` };
   }
 
   function findXinhuoTaskWidget() {
@@ -499,10 +515,18 @@
   }
 
   function findMainTweetArticle() {
-    const pinned = document.querySelector('article[tabindex="-1"]');
-    if (pinned && isVisible(pinned)) return pinned;
-    const articles = Array.from(document.querySelectorAll("article")).filter(isVisible);
-    return articles[0] || null;
+    const target = normalizeTweetUrl(activeTargetUrl || location.href, true);
+    if (!target) return null;
+    const matches = Array.from(document.querySelectorAll("article")).filter((article) => {
+      if (!isVisible(article) || hasAriaHiddenAncestor(article)) return false;
+      const ownTimeLinks = Array.from(article.querySelectorAll('a[href*="/status/"]')).filter((link) => {
+        const embedded = link.closest('[data-testid="quoteTweet"], [role="link"]');
+        return link.closest("article") === article && (!embedded || embedded === link) && link.querySelector("time");
+      });
+      const ids = new Set(ownTimeLinks.map((link) => normalizeTweetUrl(link.href, true)).filter(Boolean));
+      return ids.size === 1 && ids.has(target);
+    });
+    return matches.length === 1 ? matches[0] : null;
   }
 
   function cleanTweetText(raw) {
@@ -654,9 +678,13 @@
 
   function findVisibleOwnReplyArticle(handle, mainArticle, mainTweetText) {
     const normalizedHandle = normalizeHandle(handle);
-    const articles = Array.from(document.querySelectorAll("article")).filter(isVisible);
-    for (const article of articles) {
-      if (article === mainArticle) continue;
+    const articles = Array.from(document.querySelectorAll("article"));
+    const targetIndex = articles.indexOf(mainArticle);
+    if (targetIndex < 0) return null;
+    const column = mainArticle.closest('[data-testid="primaryColumn"]');
+    for (const article of articles.slice(targetIndex + 1)) {
+      if (!isVisible(article) || hasAriaHiddenAncestor(article) || article.parentElement?.closest("article")
+          || article.closest('[data-testid="primaryColumn"]') !== column) continue;
       const articleHandle = normalizeHandle(extractAuthorHandle(article));
       if (!articleHandle || articleHandle !== normalizedHandle) continue;
 
@@ -734,7 +762,7 @@
       const verified = await waitForLikeApplied(article, 4000).catch(() => false);
       return verified
         ? { ok: true, status: "liked", message: "已点赞当前推文" }
-        : { ok: true, status: "clicked_unverified", message: "已点击点赞但未确认状态" };
+        : { ok: false, status: "clicked_unverified", message: "已点击点赞但未确认状态，未继续任务" };
     } catch (error) {
       return { ok: false, status: "error", message: `点赞跳过：${error.message || String(error)}` };
     }
@@ -835,6 +863,7 @@
       node.getAttribute?.("title")
     ].filter(Boolean).join(" "));
     if (testid === "unlike" || /Unlike|取消喜欢|取消点赞|已喜欢/.test(text)) return -1;
+    if (testid !== "like" && !/^(?:like\b|喜欢|点赞)/i.test(text)) return -1;
 
     let score = 0;
     if (testid === "like") score += 100;
@@ -867,12 +896,17 @@
   }
 
   async function trySolaBridge(payload, settings) {
+    const runId = activeRunId;
+    assertActiveRun(runId);
+    const deadlineAt = globalThis[SINGLETON_KEY]?.replyDeadlineAt;
+    const timeoutMs = Math.min(Math.max(5000, settings.actionDelayMs * 5),
+      Number.isFinite(deadlineAt) ? Math.max(0, deadlineAt - Date.now()) : Infinity);
     const requestId = `lh-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const response = await new Promise((resolve) => {
       const timer = setTimeout(() => {
         window.removeEventListener("message", listener);
         resolve(null);
-      }, Math.max(5000, settings.actionDelayMs * 5));
+      }, timeoutMs);
 
       function listener(event) {
         if (event.source !== window) return;
@@ -888,12 +922,13 @@
         source: "lighthouse-comment-runner",
         type: "REPLY_REQUEST",
         requestId,
+        ...(Number.isFinite(deadlineAt) ? { deadlineAt } : {}),
         text: payload.replyText,
         task: payload
       }, "*");
     });
 
-    if (!response) return { ok: false, message: "Sola bridge unavailable" };
+    if (response?.ok !== true) return { ok: false, uncertain: true, message: "Sola Bridge 未确认回复结果，已禁止改用原生方式重发" };
     return {
       ok: Boolean(response.ok),
       message: response.message || "Sola bridge finished",
@@ -905,19 +940,25 @@
   async function openReplyComposer(settings) {
     const runId = activeRunId;
     assertActiveRun(runId);
-    const existingComposer = await findReplyBox({ soft: true });
+    const inline = await findReplyBox({ soft: true, timeoutMs: 500, targetInline: true });
     assertActiveRun(runId);
-    if (existingComposer) return;
+    if (inline) {
+      if (getReplyComposerText(inline)) throw new Error("目标帖已有草稿，请先手动处理");
+      replyComposer = inline;
+      return;
+    }
+    priorReplyComposers = new Set(collectReplyComposers());
 
     const replyButton = await waitFor(() => {
       const mainArticle = findMainTweetArticle();
       const candidate = mainArticle?.querySelector("[data-testid='reply']");
-      return candidate && isVisible(candidate) ? candidate : null;
+      return candidate && candidate.closest("article") === mainArticle && isVisible(candidate) ? candidate : null;
     }, 15000, "未找到主推文回复按钮");
     assertActiveRun(runId);
     replyButton.scrollIntoView({ block: "center", inline: "center" });
     await wait(settings.actionDelayMs);
     assertActiveRun(runId);
+    activeStepStartedAt = Date.now();
     await clickElement(replyButton);
     assertActiveRun(runId);
     await findReplyBox({ timeoutMs: 12000 });
@@ -966,52 +1007,57 @@
       throw new Error(ready.reason === "account_restriction" ? "ACCOUNT_RESTRICTION: X 提示账号可能不允许执行操作" : "回复按钮未就绪或不可点击");
     }
 
-    await clickElement(ready.button);
-    assertActiveRun(runId);
-    // The draft-state poll below already verifies the send; no fixed sleep.
-    const success = await waitForReplySuccess(30000, 600, { replyInput, replyButton: ready.button });
-    assertActiveRun(runId);
-    if (!success.ok) {
-      const draftState = success.draftState || (await getReplyDraftState());
-      throw new Error(success.reason === "account_restriction" ? "ACCOUNT_RESTRICTION: 回复后出现账号限制提示" : `回复确认失败：${success.reason || "草稿仍存在"}，draft=${JSON.stringify(draftState)}`);
-    }
+    try {
+      const before = readReplySuccessStatus();
+      await clickElement(ready.button);
+      assertActiveRun(runId);
+      const success = await waitForReplySuccess(30000, 600, { replyInput, before });
+      assertActiveRun(runId);
+      if (!success.ok) {
+        const draftState = success.draftState || (await getReplyDraftState());
+        throw new Error(success.reason === "account_restriction" ? "ACCOUNT_RESTRICTION: 回复后出现账号限制提示" : `回复确认失败：${success.reason || "草稿仍存在"}，draft=${JSON.stringify(draftState)}`);
+      }
 
-    replyInput.blur();
-    document.body.focus();
-    const postCheck = await waitForDraftClearAfterReplySuccess(6000, 400);
-    assertActiveRun(runId);
-    if (postCheck?.draftState?.hasDraft) {
-      throw new Error("回复成功后草稿仍存在，已按失败处理");
+      replyInput.blur();
+      document.body.focus();
+      const postCheck = await waitForDraftClearAfterReplySuccess(6000, 400);
+      assertActiveRun(runId);
+      if (postCheck?.ok === false || postCheck?.draftState?.hasDraft) {
+        throw new Error("回复成功后草稿仍存在，无法确认回复结果");
+      }
+      return { ok: true, reason: success.reason, message: "X 回复已发送并确认成功" };
+    } catch (error) {
+      // From the first send attempt onward an error is not proof that X did
+      // not post. A new run must not silently repeat this order's reply.
+      throw Object.assign(new Error(error.message || String(error)), { uncertain: true });
     }
-    return { ok: true, reason: success.reason, message: "X 回复已发送并确认成功" };
+  }
+
+  function collectReplyComposers() {
+    const inputs = document.querySelectorAll('[data-testid="tweetTextarea_0"], [aria-label="帖子文本"], [aria-label="Post text"], [contenteditable="true"][role="textbox"]');
+    return [...new Set(Array.from(inputs, resolveReplyComposer))].filter((composer) =>
+      composer && !hasAriaHiddenAncestor(composer) && isVisible(composer));
   }
 
   async function findReplyBox(options = {}) {
-    const { timeoutMs = 10000, soft = false } = options;
-    const selectors = [
-      '[data-testid="tweetTextarea_0"]',
-      '[aria-label="帖子文本"]',
-      '[aria-label="Post text"]',
-      '[contenteditable="true"][role="textbox"]'
-    ];
+    const { timeoutMs = 10000, soft = false, targetInline = false } = options;
     try {
       return await waitFor(() => {
-        const mainArticle = findMainTweetArticle();
-        if (mainArticle) {
-          for (const selector of selectors) {
-            const scoped = mainArticle.querySelector(selector);
-            const composer = resolveReplyComposer(scoped);
-            if (composer && !hasAriaHiddenAncestor(composer) && isVisible(composer)) return composer;
-          }
+        if (targetInline) {
+          const article = findMainTweetArticle();
+          if (!article) return null;
+          const candidates = collectReplyComposers().filter((composer) => composer.closest("article") === article);
+          return candidates.length === 1 ? candidates[0] : null;
         }
-        for (const selector of selectors) {
-          const candidate = document.querySelector(selector);
-          const composer = resolveReplyComposer(candidate);
-          const ownerArticle = composer?.closest?.("article");
-          if (composer && !hasAriaHiddenAncestor(composer) && isVisible(composer)
-            && (!ownerArticle || ownerArticle === mainArticle)) return composer;
-        }
-        return null;
+        if (replyComposer) return replyComposer.isConnected && isVisible(replyComposer) ? replyComposer : null;
+        if (!priorReplyComposers || !activeStepStartedAt) return null;
+        const article = findMainTweetArticle();
+        const candidates = collectReplyComposers().filter((composer) => {
+          const owner = composer.closest("article");
+          return !priorReplyComposers.has(composer) && (!owner || owner === article);
+        });
+        if (candidates.length !== 1 || getReplyComposerText(candidates[0])) return null;
+        return (replyComposer = candidates[0]);
       }, timeoutMs, "未找到回复框");
     } catch (error) {
       if (soft) return null;
@@ -1475,28 +1521,15 @@
   async function findSendButton(options = {}) {
     const { allowDisabled = true, replyBoxOverride = null } = options;
     const replyBox = replyBoxOverride && replyBoxOverride.isConnected ? replyBoxOverride : await findReplyBox({ timeoutMs: 5000 });
-    const candidates = [];
-    const scopes = [
-      replyBox,
-      replyBox?.parentElement,
-      replyBox?.closest?.('[role="group"]'),
-      replyBox?.closest?.("form"),
-      replyBox?.closest?.("article"),
-      replyBox?.closest?.('[role="dialog"]'),
-      document
-    ].filter(Boolean);
-
-    for (const scope of scopes) {
-      scope.querySelectorAll?.('[data-testid="tweetButtonInline"], [data-testid="tweetButton"], button, [role="button"]').forEach((node) => {
-        if (!candidates.includes(node) && matchesSendButton(node)) candidates.push(node);
-      });
+    const inputs = collectReplyComposers();
+    for (let scope = replyBox?.parentElement; scope && scope !== document.body && scope !== document.documentElement; scope = scope.parentElement) {
+      if (inputs.some((input) => input !== replyBox && scope.contains(input))) return null;
+      const buttons = [...new Set(Array.from(scope.querySelectorAll('[data-testid="tweetButtonInline"], [data-testid="tweetButton"], button, [role="button"]'))
+        .filter(matchesSendButton).map(resolveClickableButtonNode))]
+        .filter((node) => node && isVisible(node) && !hasAriaHiddenAncestor(node));
+      if (buttons.length) return buttons.length === 1 && (allowDisabled || !isReplyButtonDisabled(buttons[0])) ? buttons[0] : null;
     }
-
-    const ranked = candidates
-      .map((node) => ({ node: resolveClickableButtonNode(node), score: scoreSendButton(node, replyBox) }))
-      .filter((entry) => entry.node && isVisible(entry.node) && (allowDisabled || !isReplyButtonDisabled(entry.node)))
-      .sort((a, b) => b.score - a.score);
-    return ranked[0]?.node || null;
+    return null;
   }
 
   async function waitForReplySendButtonReady(replyInput, timeoutMs, intervalMs) {
@@ -1510,12 +1543,20 @@
     return { ok: false, reason: "timeout" };
   }
 
+  function readReplySuccessStatus() {
+    return new Map(Array.from(document.querySelectorAll('[data-testid="toast"], [role="status"]')).filter((node) =>
+      isVisible(node) && !hasAriaHiddenAncestor(node)).map((node) => [node, normalizeText(node.innerText || node.textContent || "")]));
+  }
+
   async function waitForReplySuccess(timeoutMs, intervalMs, refs = {}) {
     const started = Date.now();
     while (Date.now() - started < timeoutMs) {
       if (hasAccountRestrictionBanner()) return { ok: false, reason: "account_restriction" };
       const draftState = await getReplyDraftState(refs.replyInput);
-      if (!draftState.hasDraft) return { ok: true, reason: "draft_cleared", draftState };
+      if ([...readReplySuccessStatus()].some(([node, text]) => refs.before?.get(node) !== text
+          && /^(?:(?:your )?(?:post|reply) (?:was |has been )?sent|(?:你的)?(?:帖子|推文|回复)已(?:发送|发布))(?:[。.!！]|\s+(?:view|查看)|$)/i.test(text))) {
+        return { ok: true, reason: "x_send_receipt", draftState };
+      }
       await wait(intervalMs);
     }
     return { ok: false, reason: "timeout", draftState: await getReplyDraftState(refs.replyInput) };
@@ -1772,10 +1813,12 @@
     try {
       node.scrollIntoView({ block: "center", inline: "center" });
     } catch (_) {}
+    assertActiveRun(runId);
     try {
       node.click();
       return;
     } catch (_) {}
+    assertActiveRun(runId);
     node.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
   }
 
@@ -1836,6 +1879,9 @@
     }
     if (!runId || cancelledRunIds.has(runId) || activeRunId !== runId) {
       throw new Error("X 回复流程已取消");
+    }
+    if (Date.now() >= globalThis[SINGLETON_KEY].replyDeadlineAt) {
+      throw new Error("X 回复步骤超时，未继续执行旧动作");
     }
   }
 

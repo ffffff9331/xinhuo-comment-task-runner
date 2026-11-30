@@ -8,6 +8,65 @@ const endpoint = "https://api.vayne.cc.cd/v1/responses";
 const engine = read("src/reply-engine.js");
 const background = read("src/background.js");
 
+test("reply generation sends the post text without separate author or link metadata", () => {
+  const context = vm.createContext({});
+  vm.runInContext(declaration(engine, "buildTweetContent"), context);
+  const payload = context.buildTweetContent({ text: "这是一条任务推文", authorName: "Fixture Person",
+    authorHandle: "@fixture", url: "https://x.com/fixture/status/1" });
+  assert.match(payload, /这是一条任务推文/);
+  assert.doesNotMatch(payload, /Fixture Person|@fixture|https:/);
+});
+
+function slowRelay(calls, validationMs = 0) {
+  let now = 1000;
+  const requests = [];
+  const context = vm.createContext({
+    URL, console, AbortController,
+    Date: class extends Date { static now() { return now; } },
+    setTimeout: () => 1, clearTimeout() {},
+    chrome: { runtime: { getURL: path => `chrome-extension://fixture/${path}` } },
+    async fetch(url) {
+      if (url.startsWith("chrome-extension:")) return { ok: true, text: async () => "" };
+      const [duration, status] = calls[requests.length];
+      requests.push(now);
+      now += duration;
+      return { ok: status === 200, status, text: async () => JSON.stringify({ output_text: "愿彼此多一点沟通，少些误会" }) };
+    }
+  });
+  vm.runInContext(engine, context);
+  context.delay = async ms => { now += ms; };
+  if (validationMs) {
+    const validate = context.validateFinalReplyText;
+    context.validateFinalReplyText = (...args) => { now += validationMs; return validate(...args); };
+  }
+  const generate = () => context.generateLighthouseAIReply({ apiKey: "fixture" }, { text: "善意的提醒引发了误会" }, { timeout: 120000, minChineseChars: 10 });
+  return { generate, requests };
+}
+
+test("slow 500s share one generation deadline and late successful text is discarded", async () => {
+  const relay = slowRelay([[35000, 500], [35000, 500], [35000, 500], [35000, 200]]);
+  await assert.rejects(relay.generate(), error => error.failureType === "ai_timeout" && error.diagnostics.some(item => item.reason === "api_error"));
+  assert.equal(relay.requests.length, 4);
+});
+
+test("a retry is not started once its backoff reaches the generation deadline", async () => {
+  const relay = slowRelay([[119800, 500], [10, 200]]);
+  await assert.rejects(relay.generate(), error => error.failureType === "ai_timeout");
+  assert.equal(relay.requests.length, 1);
+});
+
+test("a fast transient 500 can still produce a valid reply within the shared deadline", async () => {
+  const relay = slowRelay([[100, 500], [100, 200]]);
+  assert.equal((await relay.generate()).replyText, "愿彼此多一点沟通，少些误会");
+  assert.equal(relay.requests.length, 2);
+});
+
+test("a reply crossing the generation deadline during validation is not returned", async () => {
+  const relay = slowRelay([[119999, 200]], 2);
+  await assert.rejects(relay.generate(), error => error.failureType === "ai_timeout");
+  assert.equal(relay.requests.length, 1);
+});
+
 function declaration(source, name) {
   const match = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
   assert.ok(match, name);
