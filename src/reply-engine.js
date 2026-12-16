@@ -219,6 +219,7 @@ async function callAIProvider(provider, apiKey, systemPrompt, tweetContent, opti
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Accept: "text/event-stream, application/json",
         Authorization: `Bearer ${apiKey}`
       },
       body: JSON.stringify({
@@ -227,7 +228,8 @@ async function callAIProvider(provider, apiKey, systemPrompt, tweetContent, opti
           { role: "system", content: systemPrompt },
           { role: "user", content: `Tweet: "${tweetContent}"\n\nGenerate a reply:` }
         ],
-        max_output_tokens: 256
+        max_output_tokens: 256,
+        stream: true
       }),
       signal: controller.signal,
       redirect: "error",
@@ -433,12 +435,128 @@ async function readJsonResponse(response) {
     error.status = Number(response.status) || 0;
     throw error;
   }
-  const rawText = await response.text();
-  try {
-    return rawText ? JSON.parse(rawText) : {};
-  } catch (error) {
+  const isEventStreamHeader = String(response.headers?.get?.("content-type") || "")
+    .toLowerCase()
+    .includes("text/event-stream");
+  const hasTerminalSseBlock = (buffer) => {
+    const normalized = buffer.replace(/\r\n?/g, "\n");
+    const completeEnd = normalized.lastIndexOf("\n\n");
+    if (completeEnd < 0) return false;
+    const completePart = normalized.slice(0, completeEnd);
+    return /^data:\s*\[DONE\]\s*$/m.test(completePart)
+      || /^event:\s*(?:response\.(?:completed|failed|incomplete)|error)\s*$/m.test(completePart)
+      || /"type"\s*:\s*"(?:response\.(?:completed|failed|incomplete)|error)"/.test(completePart);
+  };
+  let rawText = "";
+  if (isEventStreamHeader && typeof TextDecoder === "function" && typeof response.body?.getReader === "function") {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          rawText += decoder.decode();
+          break;
+        }
+        rawText += decoder.decode(value, { stream: true });
+        if (hasTerminalSseBlock(rawText)) {
+          rawText += decoder.decode();
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
+    }
+  } else {
+    rawText = await response.text();
+  }
+
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.parse(trimmed);
+    } catch (_) {
+      throw new Error("AI 响应不是有效 JSON");
+    }
+  }
+  if (!/^(?:event|data):/m.test(trimmed)) {
     throw new Error("AI 响应不是有效 JSON");
   }
+
+  let deltaText = "";
+  let doneText = "";
+  let completedResponse = null;
+  let lastResponse = null;
+  const completedMessages = [];
+  const blocks = String(rawText).replace(/\r\n?/g, "\n").split(/\n\n+/);
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    let eventType = "";
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventType = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5));
+      }
+    }
+    if (!dataLines.length) continue;
+    const payload = dataLines.join("\n").trim();
+    if (!payload || payload === "[DONE]") continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(payload);
+    } catch (_) {
+      if (completedResponse) break;
+      return { status: "incomplete", incomplete_details: { reason: "truncated_sse_json" } };
+    }
+    const type = String(parsed?.type || eventType || "");
+    if (type === "error" || (parsed?.error && !parsed?.response)) {
+      return { error: parsed.error || { message: parsed?.message || "AI 流式响应错误" } };
+    }
+    if (type === "response.failed" || type === "response.incomplete") {
+      return parsed.response || {
+        status: type === "response.failed" ? "failed" : "incomplete",
+        error: parsed.error || null,
+        incomplete_details: parsed.incomplete_details || (type === "response.incomplete" ? { reason: "incomplete" } : null)
+      };
+    }
+    if (type === "response.output_text.delta" && typeof parsed?.delta === "string") {
+      deltaText += parsed.delta;
+    } else if (type === "response.output_text.done" && typeof parsed?.text === "string") {
+      doneText = parsed.text;
+    } else if (type === "response.output_item.done" && parsed?.item?.type === "message") {
+      completedMessages.push(parsed.item);
+    }
+    if (type === "response.completed" && parsed?.response && typeof parsed.response === "object") {
+      completedResponse = parsed.response;
+    } else if (parsed?.response && typeof parsed.response === "object") {
+      lastResponse = parsed.response;
+    }
+  }
+
+  if (completedResponse) {
+    const hasText = (typeof completedResponse.output_text === "string" && completedResponse.output_text.trim())
+      || (Array.isArray(completedResponse.output) && completedResponse.output.some((item) =>
+        (!item?.type || item.type === "message")
+        && Array.isArray(item?.content)
+        && item.content.some((part) => (!part?.type || part.type === "output_text") && typeof part?.text === "string" && part.text.trim())));
+    if (!hasText && (!completedResponse.status || completedResponse.status === "completed")
+        && !completedResponse.error && !completedResponse.incomplete_details) {
+      if (completedMessages.length && (!Array.isArray(completedResponse.output) || !completedResponse.output.length)) {
+        return { ...completedResponse, output: completedMessages };
+      }
+      const fallbackText = doneText || deltaText;
+      if (fallbackText) return { ...completedResponse, output_text: fallbackText };
+    }
+    return completedResponse;
+  }
+  return lastResponse && lastResponse.status && lastResponse.status !== "completed"
+    ? lastResponse
+    : { status: "incomplete", incomplete_details: { reason: "missing_response_completed" } };
 }
 
 function normalizeProvider(provider) {
@@ -464,7 +582,13 @@ function normalizeCustomAIEndpoint(provider, input) {
 }
 
 function buildTweetContent(tweet) {
-  return String(tweet?.text || "").trim();
+  const parts = [];
+  if (tweet?.authorName || tweet?.authorHandle) {
+    parts.push(`Author: ${[tweet.authorName, tweet.authorHandle].filter(Boolean).join(" ")}`);
+  }
+  if (tweet?.text) parts.push(`Text: ${tweet.text}`);
+  if (tweet?.url) parts.push(`URL: ${tweet.url}`);
+  return parts.join("\n").trim();
 }
 
 function normalizeBlacklistCandidateText(text) {

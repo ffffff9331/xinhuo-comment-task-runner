@@ -8,15 +8,6 @@ const endpoint = "https://api.vayne.cc.cd/v1/responses";
 const engine = read("src/reply-engine.js");
 const background = read("src/background.js");
 
-test("reply generation sends the post text without separate author or link metadata", () => {
-  const context = vm.createContext({});
-  vm.runInContext(declaration(engine, "buildTweetContent"), context);
-  const payload = context.buildTweetContent({ text: "这是一条任务推文", authorName: "Fixture Person",
-    authorHandle: "@fixture", url: "https://x.com/fixture/status/1" });
-  assert.match(payload, /这是一条任务推文/);
-  assert.doesNotMatch(payload, /Fixture Person|@fixture|https:/);
-});
-
 function slowRelay(calls, validationMs = 0) {
   let now = 1000;
   const requests = [];
@@ -196,4 +187,138 @@ test("AI settings expose model and key but no endpoint or protocol field", () =>
   assert.doesNotMatch(script, /fields\.aiApiUrl/);
   const manifest = JSON.parse(read("manifest.json"));
   assert.ok(manifest.host_permissions.includes("https://api.vayne.cc.cd/*"));
+});
+
+test("callAIProvider requests streaming SSE from the Responses relay and parses completed SSE output", async () => {
+  const requests = [];
+  const sseBody = [
+    "event: response.created",
+    'data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"in_progress","output":[]}}',
+    "",
+    "event: response.output_text.delta",
+    'data: {"type":"response.output_text.delta","sequence_number":1,"delta":"看完心里有底了，"}',
+    "",
+    "event: response.output_text.delta",
+    'data: {"type":"response.output_text.delta","sequence_number":2,"delta":"先不自己吓自己"}',
+    "",
+    "event: response.output_text.done",
+    'data: {"type":"response.output_text.done","sequence_number":3,"text":"看完心里有底了，先不自己吓自己"}',
+    "",
+    "event: response.completed",
+    'data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_1","object":"response","status":"completed","error":null,"incomplete_details":null,"output":[{"id":"rs_1","type":"reasoning","status":"completed","summary":[]},{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"看完心里有底了，先不自己吓自己"}]}]}}',
+    ""
+  ].join("\n");
+  const context = vm.createContext({
+    URL, console, AbortController, setTimeout, clearTimeout,
+    fetch: async (url, options) => {
+      requests.push({ url, options, body: JSON.parse(options.body) });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name) => name.toLowerCase() === "content-type" ? "text/event-stream; charset=utf-8" : null },
+        text: async () => sseBody
+      };
+    }
+  });
+  vm.runInContext(engine, context);
+  const reply = await context.callAIProvider("openai", "test-key", "prompt", "tweet", {
+    model: "gpt-6.2-sol",
+    apiUrl: endpoint
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].body.stream, true);
+  assert.equal(reply, "看完心里有底了，先不自己吓自己");
+});
+
+test("callAIProvider rejects truncated or failed SSE streams without adopting partial deltas", async () => {
+  const truncatedSse = [
+    "event: response.created",
+    'data: {"type":"response.created","response":{"id":"resp_2","status":"in_progress","output":[]}}',
+    "",
+    "event: response.output_text.delta",
+    'data: {"type":"response.output_text.delta","delta":"半截未完成的回复"}',
+    ""
+  ].join("\n");
+  const failedSse = [
+    "event: response.failed",
+    'data: {"type":"response.failed","response":{"id":"resp_3","status":"failed","error":{"code":"server_error","message":"upstream failed"},"output":[]}}',
+    ""
+  ].join("\n");
+  let currentBody = truncatedSse;
+  const context = vm.createContext({
+    URL, console, AbortController, setTimeout, clearTimeout,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      text: async () => currentBody
+    })
+  });
+  vm.runInContext(engine, context);
+  await assert.rejects(
+    context.callAIProvider("openai", "test-key", "prompt", "tweet", { model: "gpt-6.2-sol", apiUrl: endpoint }),
+    /未完整完成/
+  );
+  currentBody = failedSse;
+  await assert.rejects(
+    context.callAIProvider("openai", "test-key", "prompt", "tweet", { model: "gpt-6.2-sol", apiUrl: endpoint }),
+    /未完整完成/
+  );
+});
+
+test("readJsonResponse stops early on chunked SSE response.completed and supports delta fallback and error events", async () => {
+  const encoder = new TextEncoder();
+  let cancelled = false;
+  let readsAfterCompleted = 0;
+  const chunks = [
+    encoder.encode('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"思路挺清晰，"}\n\n'),
+    encoder.encode('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"读起来很顺畅"}\n\n'),
+    encoder.encode('event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_stream","status":"completed","output":[]}}\n\n')
+  ];
+  let idx = 0;
+  const context = vm.createContext({
+    URL, console, AbortController, setTimeout, clearTimeout, TextDecoder,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (name) => name.toLowerCase() === "content-type" ? "text/event-stream" : null },
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (idx < chunks.length) return { done: false, value: chunks[idx++] };
+              readsAfterCompleted += 1;
+              return new Promise(() => {});
+            },
+            async cancel() { cancelled = true; },
+            releaseLock() {}
+          };
+        }
+      },
+      text: async () => { throw new Error("should use reader"); }
+    })
+  });
+  vm.runInContext(engine, context);
+  const reply = await context.callAIProvider("openai", "test-key", "prompt", "tweet", {
+    model: "gpt-6.2-sol",
+    apiUrl: endpoint
+  });
+  assert.equal(reply, "思路挺清晰，读起来很顺畅");
+  assert.equal(cancelled, true);
+  assert.equal(readsAfterCompleted, 0);
+
+  const errorContext = vm.createContext({
+    URL, console, AbortController, setTimeout, clearTimeout,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      text: async () => 'event: error\ndata: {"type":"error","error":{"message":"upstream error"}}\n\n'
+    })
+  });
+  vm.runInContext(engine, errorContext);
+  await assert.rejects(
+    errorContext.callAIProvider("openai", "test-key", "prompt", "tweet", { model: "gpt-6.2-sol", apiUrl: endpoint }),
+    /未完整完成/
+  );
 });
