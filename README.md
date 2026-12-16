@@ -1,6 +1,6 @@
 # 薪火自动接单助手
 
-当前版本：**0.1.53** · Chrome Manifest V3 扩展。
+当前版本：**0.1.55** · Chrome Manifest V3 扩展。
 
 [下载最新版 ZIP](https://github.com/ffffff9331/xinhuo-comment-task-runner/archive/refs/heads/main.zip) · [GitHub 仓库](https://github.com/ffffff9331/xinhuo-comment-task-runner)
 

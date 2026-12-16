@@ -2,7 +2,7 @@
   // Keep Xinhuo page state namespaced so another X extension cannot replace it.
   const SINGLETON_KEY = "__xinhuoCommentTaskRunnerXSingleton__";
   const RUN_LOCK_KEY = "__xinhuoCommentTaskRunnerXRunLock__";
-  const SCRIPT_VERSION = "0.1.53";
+  const SCRIPT_VERSION = "0.1.55";
   const INSTANCE_ID = `x-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const RESERVED_X_HANDLE_SLUGS = new Set(["home", "explore", "notifications", "messages", "jobs", "i", "settings"]);
   const existingSingleton = globalThis[SINGLETON_KEY];
