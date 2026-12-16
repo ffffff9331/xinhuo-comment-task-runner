@@ -132,7 +132,12 @@ async function handleMessage(message, sender) {
       const pending = startXinhuoRun(messageWindowId);
       const state = runtimeState;
       const runId = state.runId;
-      const result = await pending;
+      let result;
+      try { result = await pending; }
+      catch (error) {
+        if (runtimeState === state && state.runId === runId && state.running) return pauseXinhuoTabFailure(error, state, runId);
+        throw error;
+      }
       if (runtimeState === state && state.runId === runId && !result?.cancelled && result?.ok === false && result.error) log("error", result.error);
       return result;
     }
@@ -206,9 +211,17 @@ function requiresXinhuoAIReply(task) {
 
 function enqueueManualDebugCommand(message, windowId) {
   const state = runtimeState;
-  const operation = manualDebugCommandTail.then(() => runtimeState === state && !state.stopping
-    ? runManualDebugCommand(message, windowId)
-    : { ok: false, cancelled: true, error: "旧单步队列已停止" });
+  const operation = manualDebugCommandTail.then(async () => {
+    if (runtimeState !== state || state.stopping) return { ok: false, cancelled: true, error: "旧单步队列已停止" };
+    const pending = runManualDebugCommand(message, windowId);
+    try { return await pending; }
+    catch (error) {
+      if (runtimeState === state && state.running && state.mode === "debug" && !state.manuallyStopped) {
+        return pauseXinhuoTabFailure(error, state, state.runId);
+      }
+      throw error;
+    }
+  });
   manualDebugCommandTail = operation.catch(() => {});
   return operation;
 }
@@ -219,14 +232,27 @@ async function runManualDebugCommand(message, windowId) {
   if (state.pendingXReply || state.uncertainAction?.type === "RUN_X_REPLY") {
     return { ok: false, error: "当前 X 回复结果尚未核对，不能接管或重复执行", state };
   }
+  if (["CLICK_X_TASK_VERIFY", "COMPLETE_X_TASK_WIDGET", "XINHUO_CONFIRM_AND_WAIT_VERIFICATION"].includes(state.uncertainAction?.type)) {
+    return { ok: false, error: "旧提交结果未知，请在原窗口打开本单详情，再点全量检测核对；不会重新提交", state };
+  }
+  if (state.pendingVerificationAction && ["DEBUG_XINHUO_RUN_X_REPLY", "DEBUG_XINHUO_COMPLETE_X_TASK"].includes(message.type)) {
+    return { ok: false, error: "本单已进入提交环节，请从第 6 步只读核对结果", state };
+  }
   const runId = state.runId;
   if (["DEBUG_XINHUO_OPEN_TASKS", "DEBUG_XINHUO_OPEN_FIRST_TASK"].includes(message.type)
       && (runtimeState.uncertainAction || (runtimeState.currentTask?.claimed
         && !hasLatchedXinhuoCompletion(runtimeState.completionEvidence?.runId)))) {
     return { ok: false, error: "旧订单尚未核对，不能接管或打开另一任务", state: runtimeState };
   }
-  const lockResult = lockRuntimeWindowForCommand(windowId, message.type);
-  if (!lockResult.ok) return { ok: false, error: lockResult.error, state: runtimeState };
+  if (state.running && Number.isInteger(windowId) && Number.isInteger(state.windowId) && windowId !== state.windowId) {
+    const lock = lockRuntimeWindowForCommand(windowId, message.type);
+    return { ok: false, error: lock.error, state };
+  }
+  if (state.uncertainAction || state.currentTask?.claimed) {
+    if (Number.isInteger(windowId) && Number.isInteger(state.windowId) && state.windowId !== windowId) {
+      return { ok: false, error: "请在原薪火窗口继续处理未决订单", state };
+    }
+  }
   if (["DEBUG_XINHUO_CLAIM_OPEN_X", "DEBUG_XINHUO_RUN_X_REPLY"].includes(message.type)) {
     const settings = await getSettings();
     if (runtimeState !== state || state.runId !== runId || state.stopping) return { ok: false, cancelled: true };
@@ -237,6 +263,8 @@ async function runManualDebugCommand(message, windowId) {
       return { ok: false, error: "尚未配置 AI API Key，请在侧栏重新填写并保存", state };
     }
   }
+  const lockResult = lockRuntimeWindowForCommand(windowId, message.type);
+  if (!lockResult.ok) return { ok: false, error: lockResult.error, state: runtimeState };
   state.manuallyStopped = false;
   await prepareDebugRunForCommand(windowId, message.type);
   if (runtimeState !== state || !state.running || state.mode !== "debug") return { ok: false, cancelled: true };
@@ -251,7 +279,7 @@ async function runManualDebugCommand(message, windowId) {
     case "DEBUG_XINHUO_RUN_X_REPLY":
       return debugRunXinhuoXReply();
     case "DEBUG_XINHUO_COMPLETE_X_TASK":
-      return debugCompleteXinhuoXTask();
+      return debugCompleteXinhuoXTask({ manualSubmit: message.manualSubmit === true });
     case "DEBUG_XINHUO_WAIT_COMPLETION":
       return debugWaitXinhuoCompletionAndReturn();
     case "DEBUG_XINHUO_RETURN_TASKS":
@@ -426,6 +454,7 @@ async function debugRunXinhuoXReply() {
   const state = runtimeState;
   const runId = state.runId;
   const current = () => runtimeState === state && state.runId === runId && state.running;
+  if (state.currentTask?.claimed !== true) return { ok: false, error: "请先接取当前薪火订单，再执行 X 回复", state };
   const settings = await getSettings();
   if (!current()) return { ok: false, cancelled: true };
   if (!settings.aiApiKey && requiresXinhuoAIReply(state.currentTask)) return { ok: false, error: "尚未配置 AI API Key，未执行回复", state };
@@ -437,29 +466,43 @@ async function debugRunXinhuoXReply() {
   if (!current()) return { ok: false, cancelled: true };
   await delay(Math.max(XINHUO_X_HYDRATION_MS, settings.actionDelayMs * 2));
   if (!current()) return { ok: false, cancelled: true };
+  const replySettings = await getSettings();
+  if (!current()) return { ok: false, cancelled: true };
+  if (!replySettings.aiApiKey && requiresXinhuoAIReply(state.currentTask)) return { ok: false, error: "AI API Key 已清除，未执行回复", state };
   const result = await sendToTab(xTab.id, {
     type: "RUN_X_REPLY",
     runId: runtimeState.runId,
     task: runtimeState.currentTask,
-    settings: toContentSettings(settings)
+    settings: toContentSettings(replySettings)
   });
   if (!current()) return { ok: false, cancelled: true };
   if (!result?.ok) return failDebugStep(result, "薪火 X 回复步骤失败");
   runtimeState.lastXResult = result;
-  await recordReplyHistory(result);
   if (!current()) return { ok: false, cancelled: true };
+  const latest = await getSettings();
+  if (!current()) return { ok: false, cancelled: true };
+  if (result.mode === "fill" || latest.replyMode === "fill" || latest.autoSubmitXinhuo === false) {
+    const message = result.mode === "fill" ? "已填入草稿，请先在 X 手动发送，再点第 5 步" : "自动提交已关闭；需提交时请手动点第 5 步";
+    setStage("awaiting_manual_submit");
+    log("info", message);
+    return { ok: true, queueFinished: true, message, result, state };
+  }
   setStage("xinhuo_x_replied");
   log("info", result.message || "薪火 X 回复已完成");
   return { ok: true, result, state: runtimeState };
 }
 
-async function debugCompleteXinhuoXTask() {
+async function debugCompleteXinhuoXTask({ manualSubmit = false } = {}) {
   const state = runtimeState;
   const runId = state.runId;
   const current = () => runtimeState === state && state.runId === runId && state.running;
-  const xTab = await resolveCurrentXinhuoXTab();
-  if (!current()) return { ok: false, cancelled: true };
+  if (state.currentTask?.claimed !== true) return { ok: false, error: "请先接取当前薪火订单，再提交 X 核验", state };
   const settings = await getSettings();
+  if (!current()) return { ok: false, cancelled: true };
+  if (!manualSubmit && (settings.autoSubmitXinhuo === false || settings.replyMode === "fill" || state.lastXResult?.mode === "fill")) {
+    return { ok: true, queueFinished: true, message: "请确认 X 动作已完成，再手动点第 5 步提交", state };
+  }
+  const xTab = await resolveCurrentXinhuoXTab();
   if (!current()) return { ok: false, cancelled: true };
   const control = { stopped: false };
   const keeper = maintainXinhuoXForeground(xTab.id, runtimeState.runId, control);
@@ -467,6 +510,13 @@ async function debugCompleteXinhuoXTask() {
   try {
     await delay(XINHUO_FOREGROUND_MS);
     if (!current()) return { ok: false, cancelled: true };
+    if (!manualSubmit) {
+      const latest = await getSettings();
+      if (!current()) return { ok: false, cancelled: true };
+      if (latest.autoSubmitXinhuo === false || latest.replyMode === "fill") {
+        return { ok: true, queueFinished: true, message: "自动提交已关闭；需提交时请手动点第 5 步", state };
+      }
+    }
     beginXinhuoXSubmission(xTab.id);
     result = await sendToTab(xTab.id, {
       type: "COMPLETE_X_TASK_WIDGET",
@@ -585,8 +635,10 @@ async function reconcileUncertainXinhuoClaim(windowId, { manualRestart = false }
   const detailPath = strictTaskPath(task?.detailPath || task?.taskKey);
   const tweetUrl = strictTweetUrl(task?.tweetUrl);
   const replyIntent = intent?.type === "RUN_X_REPLY" && intent.protocol === 1 && task?.claimed === true;
+  const verificationIntent = ["CLICK_X_TASK_VERIFY", "COMPLETE_X_TASK_WIDGET", "XINHUO_CONFIRM_AND_WAIT_VERIFICATION"].includes(intent?.type)
+    && task?.claimed === true;
   const supported = ["XINHUO_SELECT_AND_CLAIM", "DEBUG_XINHUO_CLAIM_CURRENT_TASK"].includes(intent?.type)
-    || (intent?.type === "XINHUO_CLAIM" && intent.protocol === 1) || replyIntent;
+    || (intent?.type === "XINHUO_CLAIM" && intent.protocol === 1) || replyIntent || verificationIntent;
   if (!supported || !detailPath || !tweetUrl || strictTaskPath(intent?.taskKey) !== detailPath
       || !intent.runId || !Number.isInteger(intent.tabId)) {
     return { ok: false, error: "旧动作不是可核对的领取，或缺少完整订单身份；已保留保护记录" };
@@ -650,9 +702,8 @@ async function reconcileUncertainXinhuoClaim(windowId, { manualRestart = false }
   };
   try {
     let tab;
-    if (replyIntent) {
-      // The uncertain action ran on X. Read the existing exact Xinhuo detail
-      // without changing either page; the operator may still be on the order.
+    if (replyIntent || verificationIntent) {
+      // Read the exact order without changing pages or retrying the action.
       const tabs = await chrome.tabs.query({ windowId, url: "https://xinhuo123.com/*" });
       if (!current()) return cancelled();
       tab = tabs.find(exactPage);
@@ -694,7 +745,8 @@ async function reconcileUncertainXinhuoClaim(windowId, { manualRestart = false }
           return await clearProtection(source.id, { kind: "marketplace_idle", tabId: source.id });
         }
       }
-      if (!tab) return { ok: false, error: "请在原窗口打开同一薪火订单详情，或在停止后打开已加载的薪火任务广场，再核对旧 X 回复结果" };
+      if (!tab) return { ok: false, error: verificationIntent ? "请在原窗口打开同一薪火订单详情，再核对旧提交结果"
+        : "请在原窗口打开同一薪火订单详情，或在停止后打开已加载的薪火任务广场，再核对旧 X 回复结果" };
     } else {
       try { tab = await chrome.tabs.get(intent.tabId); }
       catch (error) {
@@ -743,18 +795,19 @@ async function reconcileUncertainXinhuoClaim(windowId, { manualRestart = false }
       if (!current()) return cancelled();
     }
     const inspectedTask = inspection?.task;
-    const allowedStates = replyIntent ? ["completed", "failed"] : ["unclaimed", "completed", "failed"];
+    const allowedStates = replyIntent || verificationIntent ? ["completed", "failed"] : ["unclaimed", "completed", "failed"];
     if (!inspection?.ok || !allowedStates.includes(inspection.inspectionState)
         || strictTaskPath(inspectedTask?.detailPath) !== detailPath
         || strictTaskPath(inspectedTask?.taskKey) !== detailPath
         || !matchesTask(inspectedTask)) {
-      return { ok: false, error: replyIntent ? "薪火尚未确认同一订单已完成或结束，已保留回复保护" : inspection?.message
+      return { ok: false, error: verificationIntent ? "薪火尚未确认同一订单已完成或结束，已保留提交保护"
+        : replyIntent ? "薪火尚未确认同一订单已完成或结束，已保留回复保护" : inspection?.message
         ? `旧订单尚未取得明确未领取或已结束证据：${inspection.message}；已保留保护记录`
         : "旧订单仍在进行中或官网证据不足，已保留保护记录" };
     }
     const result = await clearProtection(inspectionTabId, { kind: inspection.inspectionState, task: inspectedTask });
     if (result.ok && runtimeState === state && state.runId === runId) {
-      log("info", `已核对${replyIntent ? "旧回复订单" : "旧领取"} ${detailPath}：${inspection.inspectionState}，允许重新扫描`);
+      log("info", `已核对${verificationIntent ? "旧提交订单" : replyIntent ? "旧回复订单" : "旧领取"} ${detailPath}：${inspection.inspectionState}，允许重新扫描`);
     }
     return result;
   } catch (error) {
@@ -769,9 +822,19 @@ async function reconcileUncertainXinhuoClaim(windowId, { manualRestart = false }
 
 async function startXinhuoRun(windowId, { automatic = false } = {}) {
   if (automatic && runtimeState.manuallyStopped) return { ok: false, cancelled: true };
-  if (runtimeState.stopping || runtimeState.claimRecoveryInFlight) return { ok: false, error: "正在停止或核对旧领取，请等待结果", state: runtimeState };
+  if (runtimeState.stopping || runtimeState.claimRecoveryInFlight || runtimeState.resumeInspectionInFlight) {
+    return { ok: false, error: "正在停止或核对旧订单，请等待结果", state: runtimeState };
+  }
   if (runtimeState.running) return { ok: false, error: "薪火自动任务正在运行", state: runtimeState };
   let recoveredMarketplaceTabId;
+  if (!automatic && runtimeState.uncertainAction?.type === "XINHUO_SELECT_AND_CLAIM"
+      && !runtimeState.uncertainAction.protocol && !runtimeState.uncertainAction.taskKey && !runtimeState.currentTask?.claimed) {
+    const previous = runtimeState;
+    const connection = await checkXinhuoConnection(windowId, { manualRestart: true });
+    if (runtimeState !== previous) return { ok: false, cancelled: true, state: runtimeState };
+    if (!connection.ok) return { ...connection, state: runtimeState };
+    recoveredMarketplaceTabId = previous.xinhuoTabId;
+  }
   if (runtimeState.uncertainAction) {
     const state = runtimeState;
     const runId = state.runId;
@@ -783,13 +846,20 @@ async function startXinhuoRun(windowId, { automatic = false } = {}) {
     if (recovery.kind === "marketplace_idle") recoveredMarketplaceTabId = recovery.tabId;
   }
   const recoverableTask = getRecoverableInterruptedTask(runtimeState);
+  if (recoverableTask && Number.isInteger(runtimeState.windowId) && runtimeState.windowId !== windowId) {
+    return { ok: false, error: "请在原薪火窗口核对旧订单", state: runtimeState };
+  }
   if (runtimeState.currentTask?.claimed && !recoverableTask) {
     return { ok: false, error: "旧订单身份不完整，无法安全核对，已保留订单", state: runtimeState };
   }
   const replyRecoveryExclusions = runtimeState.replyRecoveryExclusions;
+  const previousXinhuoTabId = runtimeState.xinhuoTabId;
+  const round = automatic ? runtimeState.marketplaceResumeRound : null;
   runtimeState = createInitialState();
+  if (round) Object.assign(runtimeState, round);
   runtimeState.replyRecoveryExclusions = replyRecoveryExclusions;
   runtimeState.currentTask = recoverableTask;
+  if (recoverableTask) runtimeState.xinhuoTabId = previousXinhuoTabId;
   runtimeState.running = true;
   runtimeState.mode = "auto";
   runtimeState.runId = createRunId();
@@ -871,7 +941,8 @@ async function startXinhuoRun(windowId, { automatic = false } = {}) {
     clearXinhuoXOpenWatch();
     clearXinhuoXSubmission();
   }
-  return runNextXinhuoTask("start");
+  try { return await runNextXinhuoTask("start"); }
+  catch (error) { return pauseXinhuoTabFailure(error, startingState, startingRunId); }
 }
 
 async function runNextXinhuoTask(reason, options = {}) {
@@ -887,6 +958,17 @@ async function runNextXinhuoTask(reason, options = {}) {
     return blockXinhuoConfiguration(error.message);
   }
   if (!current()) return { ok: false, cancelled: true };
+  const resumingClaimedTask = Boolean(options.resumeTask && Number.isInteger(options.resumeTabId));
+  if (!resumingClaimedTask && settings.runWindowEnabled) {
+    const schedule = getScheduleState(settings);
+    if (!schedule.inWindow) {
+      await enterScheduleWait(schedule);
+      return { ok: true, state };
+    }
+  }
+  if (!resumingClaimedTask && (settings.replyMode === "fill" || settings.autoSubmitXinhuo === false)) {
+    return blockXinhuoConfiguration("自动发送或自动提交已关闭，未接取下一单");
+  }
   if (!settings.aiApiKey) {
     return blockXinhuoConfiguration("尚未配置 AI API Key，已停止扫描，请重新填写并保存");
   }
@@ -895,7 +977,6 @@ async function runNextXinhuoTask(reason, options = {}) {
 
   let xinhuoTab;
   let result;
-  const resumingClaimedTask = Boolean(options.resumeTask && Number.isInteger(options.resumeTabId));
   if (resumingClaimedTask) {
     xinhuoTab = await chrome.tabs.get(options.resumeTabId);
     if (!current()) return { ok: false, cancelled: true };
@@ -939,7 +1020,7 @@ async function runNextXinhuoTask(reason, options = {}) {
   if (!isActiveRun(runId)) return { ok: false, state: runtimeState };
   if (!result?.ok || !result.task) {
     clearXinhuoXOpenWatch();
-    if (result?.task?.claimed) runtimeState.currentTask = result.task;
+    if (result?.task?.claimed) runtimeState.currentTask = mergeXinhuoTask(runtimeState.currentTask, result.task);
     if (result?.retryable && result?.returnToMarketplace) {
       runtimeState.attempts += 1;
       if (result.task) markAttemptedTask(result.task);
@@ -987,7 +1068,11 @@ async function runNextXinhuoTask(reason, options = {}) {
   if (!current()) return { ok: false, cancelled: true };
   log("info", "X 推文页已打开，等待页面加载和任务组件初始化");
   await delay(Math.max(XINHUO_X_HYDRATION_MS, settings.actionDelayMs * 2));
-  const reply = await sendToTab(xTab.id, { type: "RUN_X_REPLY", runId, task: result.task, settings: toContentSettings(settings) });
+  if (!current()) return { ok: false, cancelled: true };
+  const replySettings = await getSettings();
+  if (!current()) return { ok: false, cancelled: true };
+  if (!replySettings.aiApiKey && requiresXinhuoAIReply(state.currentTask)) return blockXinhuoConfiguration("AI API Key 已清除，已保留本单");
+  const reply = await sendToTab(xTab.id, { type: "RUN_X_REPLY", runId, task: state.currentTask, settings: toContentSettings(replySettings) });
   if (!isActiveRun(runId)) return { ok: false, state: runtimeState };
   if (!reply?.ok) {
     const message = reply?.message || "X 回复失败，已保留当前页面";
@@ -998,8 +1083,17 @@ async function runNextXinhuoTask(reason, options = {}) {
     return stopWithFailure(message, "reply_failed");
   }
   runtimeState.lastXResult = reply;
-  await recordReplyHistory(reply);
   if (!current()) return { ok: false, cancelled: true };
+  const submitSettings = await getSettings();
+  if (!current()) return { ok: false, cancelled: true };
+  if (reply.mode === "fill" || submitSettings.autoSubmitXinhuo === false || submitSettings.replyMode === "fill") {
+    const message = "已保留薪火订单；请在 X 确认动作完成，再手动点第 5 步提交";
+    state.running = false;
+    setStage("awaiting_manual_submit");
+    log("info", message);
+    await clearXinhuoKeepalive();
+    return { ok: true, queueFinished: true, message, state };
+  }
 
   setStage("foreground_wait");
   log("info", "X 回复完成，持续保持目标页在前台，等待官方组件累计有效停留时间");
@@ -1009,11 +1103,20 @@ async function runNextXinhuoTask(reason, options = {}) {
   try {
     await delay(XINHUO_FOREGROUND_MS);
     if (!isActiveRun(runId)) return { ok: false, state: runtimeState };
+    const latest = await getSettings();
+    if (!current()) return { ok: false, cancelled: true };
+    if (latest.autoSubmitXinhuo === false || latest.replyMode === "fill") {
+      state.running = false;
+      setStage("awaiting_manual_submit");
+      log("info", "自动提交已关闭；已保留本单，需提交时请手动点第 5 步");
+      await clearXinhuoKeepalive();
+      return { ok: true, queueFinished: true, state };
+    }
 
     setStage("submitting_x_task");
     log("info", "正在 X 任务组件提交任务");
     beginXinhuoXSubmission(xTab.id);
-    submit = await sendToTab(xTab.id, { type: "COMPLETE_X_TASK_WIDGET", runId, settings: toContentSettings(settings) });
+    submit = await sendToTab(xTab.id, { type: "COMPLETE_X_TASK_WIDGET", runId, settings: toContentSettings(latest) });
   } finally {
     foregroundControl.stopped = true;
     await foregroundKeeper;
@@ -1022,7 +1125,7 @@ async function runNextXinhuoTask(reason, options = {}) {
   const xClosedAfterSubmission = runtimeState.pendingXSubmission?.tabClosed === true;
   const shouldUseDetailVerificationFallback = !submit?.ok
     && !xClosedAfterSubmission
-    && !submit?.submissionAttempted;
+    && !submit?.submissionAttempted && !state.pendingVerificationAction;
   if (!submit?.ok && !xClosedAfterSubmission) {
     log("warn", `${submit?.message || "X 任务组件未确认提交"}；先回当前薪火订单读取官方结果，再决定是否失败`);
   } else {
@@ -1037,13 +1140,24 @@ async function runNextXinhuoTask(reason, options = {}) {
     : "正在回到当前薪火订单详情，只读核对结果，不重复使用 X API 补验");
   await delay(Math.max(1500, settings.actionDelayMs));
   if (!current()) return { ok: false, cancelled: true };
-  await chrome.tabs.reload(xinhuoTab.id);
+  try { await chrome.tabs.reload(xinhuoTab.id); }
+  catch (error) { return pauseXinhuoTabFailure(error, state, runId); }
   if (!current()) return { ok: false, cancelled: true };
   await waitForTabComplete(xinhuoTab.id);
   if (!current()) return { ok: false, cancelled: true };
-  await chrome.tabs.update(xinhuoTab.id, { active: true });
+  try { await chrome.tabs.update(xinhuoTab.id, { active: true }); }
+  catch (error) { return pauseXinhuoTabFailure(error, state, runId); }
   if (!current()) return { ok: false, cancelled: true };
   if (shouldUseDetailVerificationFallback) {
+    const latest = await getSettings();
+    if (!current()) return { ok: false, cancelled: true };
+    if (latest.autoSubmitXinhuo === false || latest.replyMode === "fill") {
+      state.running = false;
+      setStage("awaiting_manual_submit");
+      log("info", "自动提交已关闭；已保留本单，未触发官网补验");
+      await clearXinhuoKeepalive();
+      return { ok: true, queueFinished: true, state };
+    }
     log("warn", "X 任务组件未找到或未点击提交控件，改为在当前薪火订单执行一次官方 X API 核验兜底");
   }
   const confirmation = await sendToTab(xinhuoTab.id, {
@@ -1060,7 +1174,7 @@ async function runNextXinhuoTask(reason, options = {}) {
     if (!current()) return { ok: false, cancelled: true };
     if (released) return released;
   }
-  if (!submit?.ok && !xClosedAfterSubmission && !submit?.submissionAttempted && !confirmation?.ok) {
+  if (shouldUseDetailVerificationFallback && !confirmation?.ok) {
     return stopWithFailure(
       confirmation?.message || submit?.message || "X 组件和薪火官网均未确认任务提交，已保留当前订单",
       "submit_failed"
@@ -1117,7 +1231,8 @@ async function waitForXinhuoFinalVerification(tabId, runId, settings, initial = 
     }
     await delay(intervalMs);
     if (!isActiveRun(runId, mode)) return { ok: false, message: "薪火流程已停止" };
-    await chrome.tabs.reload(tabId);
+    try { await chrome.tabs.reload(tabId); }
+    catch (error) { return pauseXinhuoTabFailure(error, state, runId); }
     if (!current()) return { ok: false, cancelled: true };
     await waitForTabComplete(tabId);
     if (!current()) return { ok: false, cancelled: true };
@@ -1151,11 +1266,16 @@ async function finishXinhuoOfficialResult(xinhuoTab, runId, settings, finalConfi
   }
   clearXinhuoXSubmission();
   if (finalConfirmation.success === false || finalConfirmation.state === "failed") {
+    if (runtimeState.currentTask?.completionCounted) return { ok: true, duplicate: true, state };
+    runtimeState.currentTask = { ...runtimeState.currentTask, completionCounted: true };
     runtimeState.failed += 1;
+    if (typeof touchRunState === "function") await touchRunState(true);
+    if (!current()) return { ok: false, cancelled: true };
     setStage("verification_failed");
     log("warn", finalConfirmation.message || "薪火官方确认本单核验失败，返回任务广场继续扫描");
     clearCompletedXinhuoTaskState();
-    await chrome.tabs.update(xinhuoTab.id, { url: XINHUO_TASKS_URL, active: true });
+    try { await chrome.tabs.update(xinhuoTab.id, { url: XINHUO_TASKS_URL, active: true }); }
+    catch (error) { return pauseXinhuoTabFailure(error, state, runId); }
     if (!current()) return { ok: false, cancelled: true };
     await waitForTabComplete(xinhuoTab.id);
     if (!current()) return { ok: false, cancelled: true };
@@ -1167,8 +1287,9 @@ async function finishXinhuoOfficialResult(xinhuoTab, runId, settings, finalConfi
   }
   runtimeState.currentTask = { ...runtimeState.currentTask, completionCounted: true };
   runtimeState.completed += 1;
-  if (typeof touchRunState === "function") touchRunState();
+  if (typeof touchRunState === "function") await touchRunState(true);
   else runtimeState.lastProgressAt = Date.now();
+  if (!current()) return { ok: false, cancelled: true };
   // Completed orders are excluded by their own detail state; drop them from
   // the dedupe table so the next scan does not treat the plaza as stale.
   releaseXinhuoAttemptedTask(runtimeState.currentTask);
@@ -1177,7 +1298,8 @@ async function finishXinhuoOfficialResult(xinhuoTab, runId, settings, finalConfi
   await delay(Math.max(1000, settings.actionDelayMs));
   if (!runtimeState.running || runtimeState.runId !== runId) return { ok: false, cancelled: true, message: "流程已停止，保留已完成订单" };
   log("info", "本单已完成，正在返回薪火任务广场继续检测下一单");
-  await chrome.tabs.update(xinhuoTab.id, { url: XINHUO_TASKS_URL, active: true });
+  try { await chrome.tabs.update(xinhuoTab.id, { url: XINHUO_TASKS_URL, active: true }); }
+  catch (error) { return pauseXinhuoTabFailure(error, state, runId); }
   if (!current()) return { ok: false, cancelled: true };
   await waitForTabComplete(xinhuoTab.id);
   if (!runtimeState.running || runtimeState.runId !== runId) return { ok: false, cancelled: true, message: "流程已变化，未清理其他运行的订单" };
@@ -1210,7 +1332,7 @@ async function resumeXinhuoAutoAfterDebug(runId, reason) {
   const schedule = getScheduleState(settings);
   if (!schedule.inWindow) {
     await enterScheduleWait(schedule);
-    return { ok: true, queueFinished: true, message: "本单已完成，等待下个运行时段", state: runtimeState };
+    return { ok: true, queueFinished: true, message: "本单已完成，请在下个允许运行时段手动启动", state: runtimeState };
   }
   log("info", "接管订单已收尾，已交回自动接单循环");
   // The sidebar must finish its old step queue before a new order is processed.
@@ -1228,6 +1350,7 @@ function clearCompletedXinhuoTaskState() {
   runtimeState.xTabWindowId = null;
   runtimeState.lastXResult = null;
   runtimeState.completionEvidence = null;
+  delete runtimeState.pendingVerificationAction;
 }
 
 async function maintainXinhuoXForeground(tabId, runId, control = {}) {
@@ -1245,12 +1368,14 @@ async function maintainXinhuoXForeground(tabId, runId, control = {}) {
   }
 }
 
-async function stopXinhuoRun({ manual = true } = {}) {
+async function stopXinhuoRun({ manual = true, refreshMarketplace = false } = {}) {
   if (runtimeState.stopping && stopXinhuoRunPromise) {
     const state = runtimeState;
     const stopping = stopXinhuoRunPromise;
     if (manual && !state.manuallyStopped) {
       state.manuallyStopped = true;
+      state.resumePending = false;
+      delete state.marketplaceResumeRound;
       await Promise.all([stopping, persistRuntimeState(true)]);
       return runtimeState === state ? state : null;
     }
@@ -1261,9 +1386,24 @@ async function stopXinhuoRun({ manual = true } = {}) {
     replyRecoveryExclusions: previous.replyRecoveryExclusions };
   const replyIntent = previous.pendingXReply
     || (previous.uncertainAction?.type === "RUN_X_REPLY" && previous.uncertainAction.protocol === 1 ? previous.uncertainAction : null);
-  if (replyIntent) Object.assign(state, {
-    uncertainAction: replyIntent, currentTask: replyIntent.task, xinhuoTabId: previous.xinhuoTabId, windowId: previous.windowId
-  });
+  const verificationIntent = previous.pendingVerificationAction
+    || (["CLICK_X_TASK_VERIFY", "COMPLETE_X_TASK_WIDGET", "XINHUO_CONFIRM_AND_WAIT_VERIFICATION"].includes(previous.uncertainAction?.type) ? previous.uncertainAction : null);
+  const claimIntent = previous.uncertainAction?.type === "XINHUO_CLAIM" && previous.uncertainAction.protocol === 1
+    && Object.hasOwn(previous.uncertainAction, "documentId") && previous.claimPermitPending !== previous.uncertainAction
+    && previous.uncertainAction.taskKey === getXinhuoTaskIdentity(previous.currentTask) ? previous.uncertainAction : null;
+  const knownOrder = previous.currentTask?.claimed && previous.currentTask.platform === "xinhuo"
+    && !(previous.completionEvidence && hasLatchedXinhuoCompletion(previous.runId)) ? previous.currentTask : null;
+  const protectedIntent = replyIntent || verificationIntent || claimIntent;
+  if (protectedIntent || knownOrder) {
+    Object.assign(state, { currentTask: protectedIntent?.task || knownOrder || previous.currentTask,
+      xinhuoTabId: previous.xinhuoTabId, windowId: previous.windowId });
+    if (protectedIntent) state.uncertainAction = protectedIntent;
+  }
+  if (!manual && refreshMarketplace && !state.currentTask && !state.uncertainAction) {
+    state.marketplaceResumeRound = { completed: previous.completed, failed: previous.failed, attempts: previous.attempts, attemptedTasks: previous.attemptedTasks };
+    Object.assign(state, state.marketplaceResumeRound, { resumePending: true, stage: "interrupted_not_resumed",
+      windowId: previous.windowId, xinhuoTabId: previous.xinhuoTabId });
+  }
   runtimeState = state;
   for (const controller of activeAIRequests) controller.abort(new Error("任务已停止"));
   activeAIRequests.clear();
@@ -1281,9 +1421,11 @@ async function stopXinhuoRun({ manual = true } = {}) {
   cancel(previous.pendingXSubmission?.tabId, "CANCEL_X_RUN", previous.runId);
   if (previous.uncertainAction) {
     const intent = previous.uncertainAction;
-    cancel(intent.tabId, /^(?:RUN_X_|COMPLETE_X_)/.test(intent.type) ? "CANCEL_X_RUN" : "CANCEL_XINHUO_RUN", intent.runId);
+    cancel(intent.tabId, /^(?:RUN_X_|COMPLETE_X_|CLICK_X_)/.test(intent.type) ? "CANCEL_X_RUN" : "CANCEL_XINHUO_RUN", intent.runId);
   }
   if (previous.pendingXReply) cancel(replyIntent.tabId, "CANCEL_X_RUN", replyIntent.runId);
+  if (previous.pendingVerificationAction) cancel(verificationIntent.tabId,
+    verificationIntent.type === "XINHUO_CONFIRM_AND_WAIT_VERIFICATION" ? "CANCEL_XINHUO_RUN" : "CANCEL_X_RUN", verificationIntent.runId);
   // Queue the empty snapshot immediately, but never delay page cancellation
   // behind a slow or failed storage write.
   const saving = persistRuntimeState(true).then(() => null, error => error);
@@ -1330,6 +1472,21 @@ async function stopWithFailure(message, stage) {
   setStage(stage);
   log("error", message);
   return { ok: false, error: message, state: runtimeState };
+}
+
+async function pauseXinhuoTabFailure(error, state, runId) {
+  if (runtimeState !== state || state.runId !== runId || state.manuallyStopped || !state.running) {
+    return { ok: false, cancelled: true };
+  }
+  state.running = false;
+  const recoverable = state.mode === "auto" && !state.uncertainAction;
+  state.resumePending = recoverable;
+  state.mode = "idle";
+  setStage(recoverable ? "interrupted_not_resumed" : "claimed_task_recovery_blocked");
+  const message = `浏览器步骤中断：${error.message || String(error)}；已停止旧流程，将先核对当前订单`;
+  log("warn", message);
+  if (recoverable) await ensureXinhuoKeepalive();
+  return { ok: false, paused: true, error: message, message, state };
 }
 
 async function recoverXinhuoRun(message, failedStage = "recovering") {
@@ -1503,18 +1660,36 @@ async function inspectInterruptedXinhuoOrder(savedTask, options = {}) {
   const tweetUrl = normalizeTweetUrl(savedTask?.tweetUrl);
   if (!detailPath || !tweetUrl) return { kind: "unknown", message: "中断订单缺少详情或目标 X 身份" };
 
-  let tab = await getOrCreateXinhuoTab();
-  if (!current()) return cancelled();
-  assertXinhuoTab(tab, "恢复前核对薪火订单");
-  if (normalizeXinhuoTaskPath(tab.url) !== detailPath) {
-    tab = await chrome.tabs.update(tab.id, {
-      url: new URL(detailPath, XINHUO_TASKS_URL).href,
-      active: options.activate !== false
-    });
+  const windowId = state.windowId;
+  const hasWindow = Number.isInteger(windowId);
+  const matchesDetail = candidate => candidate?.windowId === windowId && !candidate.pendingUrl
+    && /^https:\/\/xinhuo123\.com\//.test(candidate.url || "")
+    && normalizeXinhuoTaskPath(candidate.url) === detailPath;
+  let tab;
+  if (hasWindow) {
+    if (Number.isInteger(state.xinhuoTabId)) {
+      try { tab = await chrome.tabs.get(state.xinhuoTabId); } catch (_) {}
+      if (!current()) return cancelled();
+    }
+    if (!matchesDetail(tab)) {
+      const candidates = await chrome.tabs.query({ windowId, url: "https://xinhuo123.com/*" });
+      if (!current()) return cancelled();
+      tab = candidates.find(matchesDetail);
+    }
+    if (!tab) return { kind: "unknown", message: "请在原薪火窗口打开旧订单详情，再核对结果" };
+  } else if (options.activate !== false) {
+    tab = await getOrCreateXinhuoTab();
     if (!current()) return cancelled();
-    await waitForTabComplete(tab.id);
-    if (!current()) return cancelled();
+    assertXinhuoTab(tab, "恢复前核对薪火订单");
+    if (normalizeXinhuoTaskPath(tab.url) !== detailPath) {
+      tab = await chrome.tabs.update(tab.id, { url: new URL(detailPath, XINHUO_TASKS_URL).href, active: true });
+      if (!current()) return cancelled();
+      await waitForTabComplete(tab.id);
+      if (!current()) return cancelled();
+    }
   }
+  if (!tab) return { kind: "unknown", message: "缺少旧订单窗口，已保留订单" };
+  state.xinhuoTabId = tab.id;
   let inspection;
   for (let attempt = 0; attempt < 20; attempt += 1) {
     inspection = await sendToTab(tab.id, {
@@ -1523,18 +1698,21 @@ async function inspectInterruptedXinhuoOrder(savedTask, options = {}) {
       task: savedTask
     });
     if (!current()) return cancelled();
-    const loading = inspection?.inspectionLoading === true
-      || inspection?.message === "订单面板尚未加载";
+    if (hasWindow) {
+      const actual = await chrome.tabs.get(tab.id);
+      if (!current()) return cancelled();
+      if (!matchesDetail(actual) || state.xinhuoTabId !== tab.id) return { kind: "unknown", message: "核对期间订单页面发生变化" };
+    }
+    const loading = inspection?.inspectionLoading === true || inspection?.message === "订单面板尚未加载";
     if (inspection?.inspectionState !== "unknown" || !loading || attempt === 19) break;
-    await (typeof delay === "function" ? delay(500) : new Promise((resolve) => setTimeout(resolve, 500)));
+    await delay(500);
     if (!current()) return cancelled();
   }
-  if (inspection?.claimed === false) {
+  const task = inspection?.task;
+  if (inspection?.claimed === false && !task) {
     return { kind: "released", tab, message: inspection.message || "薪火官网未保留该已接订单" };
   }
-
-  const task = inspection?.task;
-  if (!inspection?.ok || !task?.claimed) {
+  if (!inspection?.ok || !task) {
     return { kind: "unknown", tab, message: inspection?.message || "无法确认中断薪火订单状态" };
   }
   if (normalizeXinhuoTaskPath(task.detailPath || task.taskKey) !== detailPath
@@ -1550,6 +1728,8 @@ async function inspectInterruptedXinhuoOrder(savedTask, options = {}) {
       message: officialState.message || "薪火官网已给出中断订单终态"
     };
   }
+  if (inspection.claimed === false) return { kind: "released", tab, message: inspection.message || "薪火官网已释放原订单" };
+  if (!task.claimed) return { kind: "unknown", tab, message: "无法确认中断薪火订单状态" };
   return { kind: "claimed", tab, task: mergeXinhuoTask(savedTask, task), message: officialState?.message || "薪火订单仍在进行中" };
 }
 
@@ -1588,16 +1768,20 @@ function latchXinhuoCompletion(evidence, runId) {
   if (!expectedUrl || normalizeTweetUrl(evidence.tweetUrl, true) !== expectedUrl) return false;
   runtimeState.completionEvidence = { ...evidence };
   runtimeState.uncertainAction = null;
+  delete runtimeState.pendingVerificationAction;
   touchRunState();
   return true;
 }
 
 function hasLatchedXinhuoCompletion(runId) {
   const evidence = runtimeState.completionEvidence;
+  const expectedKey = getXinhuoTaskIdentity(runtimeState.currentTask);
+  const expectedUrl = normalizeTweetUrl(runtimeState.currentTask?.tweetUrl, true);
   return Boolean(evidence
+    && expectedKey && expectedUrl
     && evidence.runId === runId
-    && evidence.taskKey === getXinhuoTaskIdentity(runtimeState.currentTask)
-    && normalizeTweetUrl(evidence.tweetUrl, true) === normalizeTweetUrl(runtimeState.currentTask?.tweetUrl, true));
+    && evidence.taskKey === expectedKey
+    && normalizeTweetUrl(evidence.tweetUrl, true) === expectedUrl);
 }
 
 async function getOrCreateXinhuoTab() {
@@ -1910,6 +2094,16 @@ async function recordXinhuoClaimIntent(message, sender) {
       return reject(error.message);
     }
     if (!active() || state.uncertainAction) return reject("读取配置期间流程已变化");
+    if (state.mode !== "debug") {
+      if (settings.runWindowEnabled && !getScheduleState(settings).inWindow) {
+        await enterScheduleWait(getScheduleState(settings));
+        return reject("当前不在允许运行时段，未接取新订单");
+      }
+      if (settings.replyMode === "fill" || settings.autoSubmitXinhuo === false) {
+        await blockXinhuoConfiguration("自动发送或自动提交已关闭，未接取新订单");
+        return reject("自动发送或自动提交已关闭");
+      }
+    }
     if (!settings.aiApiKey) return reject("尚未配置 AI API Key，请重新填写并保存");
   }
   if (normalizeXinhuoTaskPath(sender.url) !== taskKey) {
@@ -1919,12 +2113,15 @@ async function recordXinhuoClaimIntent(message, sender) {
     runId: message.runId, tabId: sender.tab.id, documentId: sender.documentId || "" };
   state.currentTask = { ...task, claimed: false };
   state.uncertainAction = intent;
+  state.claimPermitPending = intent;
   // Do not acknowledge until the order identity survives a worker restart.
   try {
     await persistRuntimeState(true);
   } catch (error) {
     if (state.uncertainAction === intent) delete state.uncertainAction;
     throw error;
+  } finally {
+    if (state.claimPermitPending === intent) delete state.claimPermitPending;
   }
   if (runtimeState !== state || !state.running || state.runId !== message.runId) {
     if (state.uncertainAction === intent) {
@@ -1960,10 +2157,10 @@ async function ensureXinhuoContentReady(tabId, settings = {}, isCurrent = null) 
   throw new Error(`薪火页面连接未就绪（tab=${tabId}）：${lastError?.message || "页面无响应"}`);
 }
 
-async function checkXinhuoConnection(windowId) {
+async function checkXinhuoConnection(windowId, { manualRestart = false } = {}) {
   const state = runtimeState;
   const runId = state.runId;
-  const current = () => runtimeState === state && state.runId === runId && !state.manuallyStopped;
+  const current = () => runtimeState === state && state.runId === runId && (manualRestart || !state.manuallyStopped);
   const cancelled = () => ({ ok: false, cancelled: true, error: "流程已停止，取消旧连接检查" });
   if (!current()) return cancelled();
   const intent = state.uncertainAction;
@@ -1999,12 +2196,12 @@ async function checkXinhuoConnection(windowId) {
     await waitForTabComplete(tab.id);
     if (!current()) return cancelled();
   }
-  let snapshot = await ensureXinhuoContentReady(tab.id, settings);
+  let snapshot = await ensureXinhuoContentReady(tab.id, settings, current);
   if (!current()) return cancelled();
   for (let attempt = 0; attempt < 40 && !snapshot.accountReady; attempt += 1) {
     await delay(250);
     if (!current()) return cancelled();
-    snapshot = await ensureXinhuoContentReady(tab.id, settings);
+    snapshot = await ensureXinhuoContentReady(tab.id, settings, current);
     if (!current()) return cancelled();
   }
   if (!snapshot.accountReady) {
@@ -2047,8 +2244,15 @@ async function sendToTab(tabId, payload) {
   const stale = () => runtimeState !== sentState || runtimeState.runId !== sentRunId;
   const readOnlyOrCancel = /^(?:CANCEL_|XINHUO_INSPECT_|CHECK_|READ_)/.test(payload.type)
     || payload.type === "XINHUO_WAIT_FOR_SUBMISSION_RESULT";
+  const restoreInspection = payload.type === "XINHUO_INSPECT_CURRENT_TASK" && !sentState.running
+    && ["interrupted_not_resumed", "claimed_task_recovery_blocked"].includes(sentState.stage)
+    && tabId === sentState.xinhuoTabId && Boolean(getXinhuoTaskIdentity(sentState.currentTask))
+    && getXinhuoTaskIdentity(payload.task) === getXinhuoTaskIdentity(sentState.currentTask)
+    && Boolean(normalizeTweetUrl(sentState.currentTask?.tweetUrl, true))
+    && normalizeTweetUrl(payload.task?.tweetUrl, true) === normalizeTweetUrl(sentState.currentTask?.tweetUrl, true);
+  const wrongRun = () => payload.runId && (payload.runId !== runtimeState.runId || (!runtimeState.running && !restoreInspection));
   if (!payload.type.startsWith("CANCEL_") && (runtimeState.manuallyStopped
-      || (payload.runId && (payload.runId !== runtimeState.runId || !runtimeState.running)))) {
+      || wrongRun())) {
     return { ok: false, cancelled: true, message: "旧流程已停止" };
   }
   if (sentState.replyRecoveryExclusions?.length
@@ -2056,10 +2260,15 @@ async function sendToTab(tabId, payload) {
       && isProtectedXinhuoReplyTask(payload.task, sentState)) {
     return { ok: false, message: "此订单或推文的旧回复结果未知，禁止重复执行 X 动作" };
   }
-  if ((runtimeState.uncertainAction || runtimeState.pendingXReply) && !readOnlyOrCancel) {
+  if ((runtimeState.uncertainAction || runtimeState.pendingXReply || runtimeState.pendingVerificationAction) && !readOnlyOrCancel) {
     return { ok: false, uncertain: true, message: "旧动作结果未知，禁止重复执行，请先核对本单" };
   }
   if (payload.settings) payload.settings = toContentSettings(payload.settings);
+  const verificationIntent = ["CLICK_X_TASK_VERIFY", "COMPLETE_X_TASK_WIDGET", "XINHUO_CONFIRM_AND_WAIT_VERIFICATION"].includes(payload.type)
+    ? { type: payload.type, protocol: 1, taskKey: getXinhuoTaskIdentity(payload.task), task: payload.task, runId: payload.runId, tabId } : null;
+  if (verificationIntent && (!verificationIntent.taskKey || payload.task?.claimed !== true || !normalizeTweetUrl(payload.task?.tweetUrl, true))) {
+    return { ok: false, message: "未确认同一薪火订单已接取，未发送核验指令" };
+  }
   let replyIntent;
   if (payload.type === "RUN_X_REPLY") {
     payload.deadlineAt = Date.now() + XINHUO_X_REPLY_TIMEOUT_MS;
@@ -2078,12 +2287,11 @@ async function sendToTab(tabId, payload) {
     }
   }
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    if (payload.runId && !payload.type.startsWith("CANCEL_") &&
-        (payload.runId !== runtimeState.runId || !runtimeState.running)) {
+    if (!payload.type.startsWith("CANCEL_") && (stale() || runtimeState.manuallyStopped || wrongRun())) {
       return { ok: false, cancelled: true, message: "流程已停止，不再重试旧消息" };
     }
     try {
-      if (!readOnlyOrCancel && (runtimeState.pendingXReply
+      if (!readOnlyOrCancel && (runtimeState.pendingXReply || runtimeState.pendingVerificationAction
         || (runtimeState.uncertainAction && runtimeState.uncertainAction !== ownClaimIntent()))) {
         return { ok: false, uncertain: true, message: "旧动作结果未知，禁止重复执行，请先核对本单" };
       }
@@ -2093,14 +2301,31 @@ async function sendToTab(tabId, payload) {
         try {
           result = await sendXinhuoReplyWithDeadline(tabId, payload, () => !stale() && !sentState.manuallyStopped
             && (!payload.runId || sentState.running));
+          if (!stale()) await recordReplyHistory(result);
         } finally {
           delete sentState.pendingXReply;
         }
         if (!stale()) persistRuntimeState();
+      } else if (verificationIntent) {
+        sentState.pendingVerificationAction = verificationIntent;
+        try { await persistRuntimeState(true); }
+        catch (_) {
+          delete sentState.pendingVerificationAction;
+          if (stale()) return { ok: false, cancelled: true };
+          return pauseXinhuoTabFailure(new Error("无法保存提交意图，未发送核验指令"), sentState, sentRunId);
+        }
+        if (stale() || wrongRun() || sentState.manuallyStopped) return { ok: false, cancelled: true };
+        result = await chrome.tabs.sendMessage(tabId, payload);
+        if (stale() || wrongRun() || sentState.manuallyStopped) return { ok: false, cancelled: true };
+        if (typeof result?.ok !== "boolean" || result.uncertain) throw new Error("未收到有效的核验回执");
+        if (result.submissionAttempted === false) {
+          delete sentState.pendingVerificationAction;
+          await persistRuntimeState(true);
+        }
       } else {
         result = await chrome.tabs.sendMessage(tabId, payload);
       }
-      if (!payload.type.startsWith("CANCEL_") && (stale() || (payload.runId && !runtimeState.running))) {
+      if (!payload.type.startsWith("CANCEL_") && (stale() || runtimeState.manuallyStopped || wrongRun())) {
         return { ok: false, cancelled: true, message: "流程已变化，未采用旧回执" };
       }
       const claimIntent = ownClaimIntent();
@@ -2146,11 +2371,16 @@ async function sendToTab(tabId, payload) {
           task: { claimed: false }, message: "扫描页面已断开，尚未授权接单，可重新检测" };
       }
       if (!replyIntent && isMissingReceiver(error) && !ownClaimIntent()) {
+        if (verificationIntent) {
+          delete sentState.pendingVerificationAction;
+          await persistRuntimeState(true);
+        }
         const injected = await injectContentScript(tabId);
         if (injected) await delay(300);
       } else if (!readOnlyOrCancel) {
-        runtimeState.uncertainAction = replyIntent || ownClaimIntent()
+        runtimeState.uncertainAction = replyIntent || verificationIntent || ownClaimIntent()
           || { type: payload.type, taskKey: payload.task?.taskKey || "", runId: payload.runId, tabId };
+        if (verificationIntent) delete sentState.pendingVerificationAction;
         runtimeState.running = false;
         runtimeState.stage = "action_result_unknown";
         const replyTimedOut = error?.code === "XINHUO_REPLY_TIMEOUT";
@@ -2370,7 +2600,7 @@ async function recordReplyHistory(result) {
   const state = runtimeState;
   const runId = state.runId;
   if (state.manuallyStopped) return;
-  if (!result?.replyText) return;
+  if (!result?.replyText || result.ok !== true || result.mode !== "post" || result.verify?.ok !== true) return;
   const task = runtimeState.currentTask || {};
   const tweet = result.tweet || {};
   const record = {
@@ -2614,7 +2844,15 @@ async function loadXinhuoSettings(snapshot) {
   }
   const { aiApiKey, ...persistentSettings } = settings;
   if (JSON.stringify(legacy) !== JSON.stringify(persistentSettings)) await persistXinhuoSettings(settings);
+  if (Object.hasOwn(sessionValues, AI_API_KEY_STORAGE_KEY)) await discardLegacySessionKey();
   return { ...persistentSettings, aiApiKey: apiKey };
+}
+
+async function discardLegacySessionKey() {
+  try { await chrome.storage.session?.remove?.(AI_API_KEY_STORAGE_KEY); }
+  catch (_) {
+    // The dedicated value remains authoritative, including an explicit empty key.
+  }
 }
 
 function saveXinhuoSettings(incoming) {
@@ -2623,8 +2861,16 @@ function saveXinhuoSettings(incoming) {
     const settings = normalizeSettings({ ...current, ...incoming, aiProvider: current.aiProvider });
     const hasKey = Object.prototype.hasOwnProperty.call(incoming, "aiApiKey");
     const apiKey = hasKey ? settings.aiApiKey : current.aiApiKey;
-    if (hasKey) await setStoredApiKey(await getTrustedLocalStorage(), apiKey);
-    await persistXinhuoSettings(settings);
+    if (hasKey) {
+      const { aiApiKey, ...persistentSettings } = settings;
+      const local = await getTrustedLocalStorage();
+      try {
+        await local.set({ settings: persistentSettings, [AI_API_KEY_STORAGE_KEY]: apiKey });
+      } catch (_) {
+        throw new Error("API Key 或配置保存失败，请重试");
+      }
+      if (!apiKey) await discardLegacySessionKey();
+    } else await persistXinhuoSettings(settings);
     return { ...settings, aiApiKey: apiKey };
   });
 }
@@ -2871,19 +3117,22 @@ async function restoreRuntimeState() {
     if (!saved || typeof saved !== "object") return;
     const replyIntent = saved.pendingXReply
       || (saved.uncertainAction?.type === "RUN_X_REPLY" && saved.uncertainAction.protocol === 1 ? saved.uncertainAction : null);
-    if (saved.manuallyStopped && !replyIntent) {
+    if (saved.manuallyStopped && !replyIntent && !saved.uncertainAction && !saved.currentTask?.claimed) {
       runtimeState = { ...createInitialState(), stage: "stopped", manuallyStopped: true,
         replyRecoveryExclusions: saved.replyRecoveryExclusions };
       await clearXinhuoKeepalive();
       return;
     }
-    const mayResume = saved.running === true && saved.mode === "auto" && !saved.uncertainAction && !replyIntent;
+    const protectedIntent = replyIntent || saved.pendingVerificationAction;
+    const mayResume = !saved.manuallyStopped && !saved.uncertainAction && !protectedIntent
+      && (saved.resumePending === true || (saved.running === true && saved.mode === "auto"));
     runtimeState = {
       ...createInitialState(),
       ...saved,
       running: false,
       mode: "idle",
-      stage: replyIntent ? "action_result_unknown" : (mayResume ? "interrupted_not_resumed" : "stopped"),
+      stage: protectedIntent || saved.uncertainAction ? "action_result_unknown" : (mayResume ? "interrupted_not_resumed" : "stopped"),
+      resumePending: mayResume,
       logs: Array.isArray(saved.logs) ? saved.logs.slice(0, 120) : [],
       pendingXOpen: null,
       pendingXSubmission: null,
@@ -2893,9 +3142,10 @@ async function restoreRuntimeState() {
       runId: saved.runId || createRunId()
     };
     delete runtimeState.pendingXReply;
-    if (replyIntent) {
-      runtimeState.uncertainAction = replyIntent;
-      runtimeState.currentTask = replyIntent.task;
+    delete runtimeState.pendingVerificationAction;
+    if (protectedIntent) {
+      runtimeState.uncertainAction = protectedIntent;
+      runtimeState.currentTask = protectedIntent.task;
     }
     log("warn", mayResume ? "Chrome 后台恢复了中断的薪火状态，等待保活闹钟自动续跑（先核对订单）" : "已恢复薪火订单记录，保持停止状态");
     if (mayResume) await ensureXinhuoKeepalive();
@@ -2947,16 +3197,20 @@ async function handleXinhuoKeepaliveTick() {
         const windowId = runtimeState.windowId;
         const marketplaceTabId = runtimeState.xinhuoTabId;
         log("info", "薪火连续 5 分钟未接到订单，停止当前运行并重新执行全量检测");
-        const stopped = await stopXinhuoRun({ manual: false });
+        const stopped = await stopXinhuoRun({ manual: false, refreshMarketplace: true });
         if (!stopped || runtimeState !== stopped || stopped.manuallyStopped) return;
         const stoppedRunId = stopped.runId;
         const restartCurrent = () => runtimeState === stopped && stopped.runId === stoppedRunId && !stopped.manuallyStopped;
-        if (Number.isInteger(marketplaceTabId)) {
+        try {
           await chrome.tabs.reload(marketplaceTabId);
           if (!restartCurrent()) return;
           await waitForTabComplete(marketplaceTabId);
+        } catch (error) {
           if (!restartCurrent()) return;
+          stopped.xinhuoTabId = null;
+          log("warn", `无法刷新旧薪火广场，将重新定位广场：${error.message || String(error)}`);
         }
+        if (!restartCurrent()) return;
         void startXinhuoRun(windowId, { automatic: true }).catch((error) => {
           if (runtimeState === stopped && !stopped.manuallyStopped) log("error", `薪火重新执行全量检测失败：${error.message || String(error)}`);
         });
@@ -2992,70 +3246,96 @@ async function tryResumeXinhuoAfterInterruption() {
   if (runtimeState.running) return true;
   if (runtimeState.uncertainAction) return false;
   if (runtimeState.mode !== "idle" || !["interrupted_not_resumed", "claimed_task_recovery_blocked"].includes(runtimeState.stage)) return false;
-  const savedTask = runtimeState.currentTask || {};
-  const hasClaimedIncompleteOrder = Boolean(savedTask.claimed && !runtimeState.completionEvidence);
-  if (hasClaimedIncompleteOrder) {
-    let inspection;
-    try {
-      inspection = await inspectInterruptedXinhuoOrder(savedTask, { activate: false });
-    } catch (error) {
+  if (state.resumeInspectionInFlight) return true;
+  state.resumeInspectionInFlight = true;
+  try { return await resume(); }
+  finally { delete state.resumeInspectionInFlight; }
+
+  async function resume() {
+    const savedTask = runtimeState.currentTask || {};
+    const hasCompletion = Boolean(state.completionEvidence && hasLatchedXinhuoCompletion(runId)
+      && ["confirmed", "failed"].includes(state.completionEvidence.state));
+    if (state.completionEvidence && !hasCompletion) state.completionEvidence = null;
+    if (hasCompletion) {
+      if (!savedTask.completionCounted) {
+        if (state.completionEvidence.state === "failed" || state.completionEvidence.success === false) state.failed += 1;
+        else state.completed += 1;
+      }
+      clearCompletedXinhuoTaskState();
+      clearXinhuoXOpenWatch();
+      clearXinhuoXSubmission();
+    }
+    const hasClaimedIncompleteOrder = Boolean(savedTask.claimed && !hasCompletion);
+    if (hasClaimedIncompleteOrder) {
+      let inspection;
+      try {
+        inspection = await inspectInterruptedXinhuoOrder(savedTask, { activate: false });
+      } catch (error) {
+        if (!current()) return false;
+        log("error", `service worker 重启后无法核对已接订单（${describeXinhuoTaskForLog(savedTask)}）：${error.message || String(error)}；已保留订单，不自动续跑`);
+        return false;
+      }
       if (!current()) return false;
-      log("error", `service worker 重启后无法核对已接订单（${describeXinhuoTaskForLog(savedTask)}）：${error.message || String(error)}；已保留订单，不自动续跑`);
-      return false;
+      if (inspection.kind === "claimed") {
+        runtimeState.xinhuoTabId = inspection.tab?.id || runtimeState.xinhuoTabId;
+        runtimeState.currentTask = inspection.task || savedTask;
+        setStage("claimed_task_recovery_blocked");
+        log("error", `service worker 重启后订单仍在官网进行中（${describeXinhuoTaskForLog(savedTask)}）：${inspection.message}；已保留订单，不自动续跑`);
+        return false;
+      }
+      if (inspection.kind === "unknown") {
+        setStage("claimed_task_recovery_blocked");
+        log("error", `service worker 重启后未能确认已接订单（${describeXinhuoTaskForLog(savedTask)}）：${inspection.message}；已保留订单，不自动续跑`);
+        return false;
+      }
+      if (inspection.kind === "completed") {
+        releaseXinhuoAttemptedTask(inspection.task || savedTask);
+        if (!savedTask.completionCounted) runtimeState.completed += 1;
+        log("info", `service worker 重启后确认旧订单已完成：${inspection.message}；清理旧订单并恢复任务广场扫描`);
+      } else if (inspection.kind === "failed") {
+        runtimeState.failed += 1;
+        log("warn", `service worker 重启后确认旧订单未通过：${inspection.message}；清理旧订单并恢复任务广场扫描`);
+      } else {
+        log("warn", `service worker 重启后确认旧订单已不在进行中：${inspection.message}；清理旧订单并恢复任务广场扫描`);
+      }
+      clearCompletedXinhuoTaskState();
+      clearXinhuoXOpenWatch();
+      clearXinhuoXSubmission();
     }
-    if (!current()) return false;
-    if (inspection.kind === "claimed") {
-      runtimeState.xinhuoTabId = inspection.tab?.id || runtimeState.xinhuoTabId;
-      runtimeState.currentTask = inspection.task || savedTask;
-      setStage("claimed_task_recovery_blocked");
-      log("error", `service worker 重启后订单仍在官网进行中（${describeXinhuoTaskForLog(savedTask)}）：${inspection.message}；已保留订单，不自动续跑`);
-      return false;
+    // The old content-script claim may still hold with the previous runId; cancel
+    // it so the resumed scan is not answered with a conflict.
+    if (Number.isInteger(runtimeState.xinhuoTabId)) {
+      try {
+        await chrome.tabs.sendMessage(runtimeState.xinhuoTabId, {
+          type: "CANCEL_XINHUO_RUN",
+          runId: runtimeState.runId
+        });
+      } catch (_) {}
+      if (!current()) return false;
     }
-    if (inspection.kind === "unknown") {
-      setStage("claimed_task_recovery_blocked");
-      log("error", `service worker 重启后未能确认已接订单（${describeXinhuoTaskForLog(savedTask)}）：${inspection.message}；已保留订单，不自动续跑`);
-      return false;
+    runtimeState.runId = createRunId();
+    runtimeState.running = true;
+    runtimeState.mode = "auto";
+    runtimeState.resumePending = false;
+    delete runtimeState.marketplaceResumeRound;
+    runtimeState.xTabId = null;
+    runtimeState.xTabWindowId = null;
+    runtimeState.lastXResult = null;
+    setStage("auto_resumed_after_restart");
+    log("warn", "service worker 重启，已自动恢复薪火扫描任务广场");
+    const resumedRunId = state.runId;
+    try { await runNextXinhuoTask("resume_after_service_worker_restart"); }
+    catch (error) {
+      await pauseXinhuoTabFailure(error, state, resumedRunId);
+      return true;
     }
-    if (inspection.kind === "completed") {
-      releaseXinhuoAttemptedTask(inspection.task || savedTask);
-      if (!savedTask.completionCounted) runtimeState.completed += 1;
-      log("info", `service worker 重启后确认旧订单已完成：${inspection.message}；清理旧订单并恢复任务广场扫描`);
-    } else if (inspection.kind === "failed") {
-      runtimeState.failed += 1;
-      log("warn", `service worker 重启后确认旧订单未通过：${inspection.message}；清理旧订单并恢复任务广场扫描`);
-    } else {
-      log("warn", `service worker 重启后确认旧订单已不在进行中：${inspection.message}；清理旧订单并恢复任务广场扫描`);
-    }
-    clearCompletedXinhuoTaskState();
-    clearXinhuoXOpenWatch();
-    clearXinhuoXSubmission();
+    return runtimeState.running;
   }
-  // The old content-script claim may still hold with the previous runId; cancel
-  // it so the resumed scan is not answered with a conflict.
-  if (Number.isInteger(runtimeState.xinhuoTabId)) {
-    try {
-      await chrome.tabs.sendMessage(runtimeState.xinhuoTabId, {
-        type: "CANCEL_XINHUO_RUN",
-        runId: runtimeState.runId
-      });
-    } catch (_) {}
-    if (!current()) return false;
-  }
-  runtimeState.runId = createRunId();
-  runtimeState.running = true;
-  runtimeState.mode = "auto";
-  runtimeState.xTabId = null;
-  runtimeState.xTabWindowId = null;
-  runtimeState.lastXResult = null;
-  setStage("auto_resumed_after_restart");
-  log("warn", "service worker 重启，已自动恢复薪火扫描任务广场");
-  await runNextXinhuoTask("resume_after_service_worker_restart");
-  return runtimeState.running;
 }
 
-function touchRunState() {
+function touchRunState(requireSuccess = false) {
   runtimeState.lastProgressAt = Date.now();
-  persistRuntimeState();
+  return persistRuntimeState(requireSuccess);
 }
 
 function persistRuntimeState(requireSuccess = false, state = runtimeState) {
@@ -3068,6 +3348,8 @@ function persistRuntimeState(requireSuccess = false, state = runtimeState) {
     stopping: false,
     logs: Array.isArray(state.logs) ? state.logs.slice(0, 120) : []
   };
+  delete snapshot.claimPermitPending;
+  delete snapshot.resumeInspectionInFlight;
   const write = runtimeStateWriteTail.then(() => chrome.storage.local.set({ [RUN_STATE_KEY]: snapshot }));
   runtimeStateWriteTail = write.catch(() => {});
   if (requireSuccess) return write;

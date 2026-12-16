@@ -300,7 +300,7 @@ for (const diagnostic of [false, true]) {
     const before = clone(h.stored[key]);
     h.c[diagnostic ? "getReplyDiagnosticRecords" : "getReplyHistoryRecords"] = async () => { entered.resolve(); await release.promise; return before || []; };
     const pending = diagnostic ? h.c.recordReplyDiagnosticHistory(h.c.buildReplyFailureRecord("ai_api_error", "late failure"))
-      : h.c.recordReplyHistory({ replyText: "late reply" });
+      : h.c.recordReplyHistory({ ok: true, mode: "post", verify: { ok: true }, replyText: "late reply" });
     await entered.promise; await h.stop(); release.resolve(); await pending;
     assert.deepEqual(h.stored[key], before); assertClean(h);
   });

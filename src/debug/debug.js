@@ -34,6 +34,7 @@ let commandStatusTimer = null;
 let commandQueueRunning = false;
 let commandGeneration = 0;
 let stateReadSequence = 0;
+let loadedSettingsFields = null;
 
 const STEP_COMPLETION_STAGES = {
   DEBUG_XINHUO_OPEN_TASKS: ["xinhuo_tasks_opened"],
@@ -57,6 +58,10 @@ stopBtn.addEventListener("click", stopRun);
 document.getElementById("clearReplyRecordsBtn").addEventListener("click", clearReplyRecords);
 
 setView(localStorage.getItem("xinhuoDebugView") || "tasks");
+startBtn.disabled = true;
+saveBtn.disabled = true;
+setStepButtonsDisabled(true);
+Object.values(fields).forEach((field) => { field.disabled = true; });
 loadState();
 setInterval(loadState, 1000);
 
@@ -96,7 +101,7 @@ async function stopRun() {
   try {
     const response = await chrome.runtime.sendMessage({ type: "STOP_RUN" });
     if (generation !== commandGeneration) return;
-    const stopped = response?.state?.uncertainAction
+    const stopped = response?.state?.uncertainAction || response?.state?.currentTask?.claimed
       ? "已停止，已保留待核对的旧订单"
       : "已停止，已清空本轮运行数据";
     showCommandStatus(response?.ok ? stopped : (response?.error || "停止失败"), response?.ok ? "success" : "error", 0);
@@ -132,7 +137,7 @@ async function runStepQueue(startIndex) {
       setButtonRunning(button, true);
       const label = button.querySelector("strong")?.textContent || "步骤";
       try {
-        const response = await sendCommandAndWaitForStage(button.dataset.command, generation);
+        const response = await sendCommandAndWaitForStage(button.dataset.command, generation, button === stepButtons[startIndex]);
         if (!current()) return;
         if (!response?.ok) {
           completed = false;
@@ -162,8 +167,9 @@ async function runStepQueue(startIndex) {
   if (current() && completed) showCommandStatus("后续流程已连续执行完成", "success");
 }
 
-async function sendCommandAndWaitForStage(command, generation = commandGeneration) {
-  const message = await withClientWindowId({ type: command });
+async function sendCommandAndWaitForStage(command, generation = commandGeneration, directlySelected = false) {
+  const message = await withClientWindowId({ type: command,
+    ...(command === "DEBUG_XINHUO_COMPLETE_X_TASK" && directlySelected ? { manualSubmit: true } : {}) });
   if (generation !== commandGeneration) return { ok: false, cancelled: true };
   const response = await chrome.runtime.sendMessage(message);
   if (generation !== commandGeneration) return { ok: false, cancelled: true };
@@ -225,27 +231,59 @@ async function loadState() {
   const response = await chrome.runtime.sendMessage({ type: "GET_STATE" });
   if (generation !== commandGeneration || readSequence !== stateReadSequence) return;
   if (!response?.ok) return;
-  if (!settingsDirty) renderSettings(response.settings || {});
+  if (!settingsDirty) {
+    const initial = !loadedSettingsFields;
+    renderSettings(response.settings || {});
+    loadedSettingsFields = readSettings();
+    if (initial) {
+      Object.values(fields).forEach((field) => { field.disabled = false; });
+      saveBtn.disabled = false;
+      startBtn.disabled = commandQueueRunning;
+      setStepButtonsDisabled(commandQueueRunning);
+    }
+  }
   renderState(response.state || {}, settingsDirty ? readSettings() : (response.settings || {}));
   if (getActiveView() === "records") await loadReplyRecords();
 }
 
 async function saveSettings() {
   const generation = commandGeneration;
+  while (saveSettings.inFlight) await saveSettings.inFlight;
+  if (generation !== commandGeneration || !loadedSettingsFields) return false;
+  const operation = persistDraft();
+  saveSettings.inFlight = operation;
   try {
-    const settings = readSettings();
-    if (!(await requestCustomAIHostPermission(settings.aiApiUrl))) return false;
-    if (generation !== commandGeneration) return false;
-    const response = await chrome.runtime.sendMessage({ type: "SAVE_SETTINGS", settings });
-    if (generation !== commandGeneration) return false;
-    if (!response?.ok) { showSaveStatus(response?.error || "配置保存失败，请重试"); return false; }
-    settingsDirty = false;
-    renderSettings(response.settings || settings);
-    showSaveStatus("已保存；API Key 已保存在本机，重启后无需重填");
-    return true;
-  } catch (_) {
-    if (generation === commandGeneration) showSaveStatus("配置保存失败，请重试");
-    return false;
+    return await operation;
+  } finally {
+    delete saveSettings.inFlight;
+  }
+
+  async function persistDraft() {
+    const draft = readSettings();
+    const settings = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== loadedSettingsFields[key]));
+    if (!Object.keys(settings).length) return true;
+    try {
+      if (draft.aiApiUrl && !(await requestCustomAIHostPermission(draft.aiApiUrl))) return false;
+      if (generation !== commandGeneration) return false;
+      const response = await chrome.runtime.sendMessage({ type: "SAVE_SETTINGS", settings });
+      if (!response?.ok) {
+        if (generation === commandGeneration) showSaveStatus(response?.error || "配置保存失败，请重试");
+        return false;
+      }
+      Object.assign(loadedSettingsFields, settings);
+      if (generation !== commandGeneration) return false;
+      const latest = readSettings();
+      settingsDirty = Object.keys(draft).some((key) => draft[key] !== latest[key]);
+      if (!settingsDirty) {
+        renderSettings(response.settings || draft);
+        loadedSettingsFields = readSettings();
+      }
+      showSaveStatus("已保存；API Key 已保存在本机，重启后无需重填");
+      return true;
+    } catch (_) {
+      if (generation === commandGeneration) showSaveStatus("配置保存失败，请重试");
+      return false;
+    }
   }
 }
 
@@ -361,6 +399,7 @@ function formatStage(value) {
     xinhuo_task_detail_opened: "任务详情已打开",
     xinhuo_x_opened: "目标 X 已打开",
     xinhuo_x_replied: "X 回复已完成",
+    awaiting_manual_submit: "等待人工发送或提交",
     xinhuo_x_task_submitted: "X 任务已提交",
     xinhuo_tasks_returned: "已返回任务广场",
     debug_step_failed: "流程步骤失败"
@@ -440,19 +479,6 @@ async function clearReplyRecords() {
   await loadReplyRecords();
 }
 
-async function requestCustomAIHostPermission(apiUrl) {
-  if (!apiUrl) return true;
-  try {
-    const url = new URL(apiUrl);
-    if (url.protocol !== "https:") throw new Error();
-    const origin = `${url.protocol}//${url.host}/*`;
-    if (await chrome.permissions.contains({ origins: [origin] })) return true;
-    if (await chrome.permissions.request({ origins: [origin] })) return true;
-  } catch (_) {}
-  showSaveStatus("请授权有效的 HTTPS API 地址");
-  return false;
-}
-
 async function withClientWindowId(payload) {
   try {
     const currentWindow = await chrome.windows.getCurrent();
@@ -501,4 +527,17 @@ function formatTime(value) {
 function formatDateTime(value) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "--" : date.toLocaleString("zh-CN", { hour12: false });
+}
+
+async function requestCustomAIHostPermission(apiUrl) {
+  if (!apiUrl) return true;
+  try {
+    const url = new URL(apiUrl);
+    if (url.protocol !== "https:") throw new Error();
+    const origin = `${url.protocol}//${url.host}/*`;
+    if (await chrome.permissions.contains({ origins: [origin] })) return true;
+    if (await chrome.permissions.request({ origins: [origin] })) return true;
+  } catch (_) {}
+  showSaveStatus("请授权有效的 HTTPS API 地址");
+  return false;
 }

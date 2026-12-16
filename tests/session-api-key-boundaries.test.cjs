@@ -45,7 +45,7 @@ for (const taskType of ["", "未知", "评论", "评论+点赞", "reply+like"]) 
 });
 
 for (const fn of ["debugClaimXinhuoTaskAndOpenX", "debugRunXinhuoXReply"]) test(`${fn} also permits known interaction-only tasks`, async () => {
-  const state = { runId: "run", running: true, currentTask: { taskType: "点赞" } };
+  const state = { runId: "run", running: true, currentTask: { taskType: "点赞", claimed: fn === "debugRunXinhuoXReply" } };
   let sends = 0;
   const c = context([fn], {
     runtimeState: state, getSettings: async () => ({ aiApiKey: "", actionDelayMs: 0 }),

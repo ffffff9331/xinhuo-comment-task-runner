@@ -220,7 +220,7 @@ for (const failure of ["response", "throw"]) test(`popup ${failure} from SAVE is
 test("sidebar SAVE failure stays visible without clearing dirty fields", async () => {
   const sidebar = fs.readFileSync(path.join(__dirname, "../src/debug/debug.js"), "utf8");
   const statuses = [];
-  const c = vm.createContext({ commandGeneration: 0, settingsDirty: true, readSettings: () => ({ aiApiUrl: endpoint }),
+  const c = vm.createContext({ commandGeneration: 0, settingsDirty: true, loadedSettingsFields: { aiApiUrl: "" }, readSettings: () => ({ aiApiUrl: endpoint }),
     requestCustomAIHostPermission: async () => true,
     chrome: { runtime: { sendMessage: async () => ({ ok: false, error: "fixture local save failed" }) } },
     showSaveStatus: value => statuses.push(value), showCommandStatus: value => statuses.push(value), renderSettings() {} });
@@ -232,7 +232,7 @@ test("sidebar SAVE failure stays visible without clearing dirty fields", async (
 for (const scenario of [
   { name: "successful replacement", key: "fixture-replacement", failLocal: false },
   { name: "explicit clear", key: "", failLocal: false },
-  { name: "dedicated key saved but public settings rejected", key: "fixture-partial", failLocal: true }
+  { name: "combined credential and settings save rejected", key: "fixture-partial", failLocal: true }
 ]) {
   test(`a delayed GET rebases after ${scenario.name}`, async () => {
     const h = await fixture({ session: { [STORED_KEY]: "fixture-before" } });
@@ -266,8 +266,9 @@ for (const scenario of [
     }
     const refreshed = await reading;
     assert.equal(refreshed.ok, true);
-    assert.equal(refreshed.settings.aiApiKey, scenario.key, "an old snapshot must not resurrect the previous credential");
-    assert.equal(h.local[STORED_KEY], scenario.key);
+    const expectedKey = scenario.failLocal ? "fixture-before" : scenario.key;
+    assert.equal(refreshed.settings.aiApiKey, expectedKey, "only a successful save may change the credential");
+    assert.equal(h.local[STORED_KEY], expectedKey);
     assert.equal(refreshed.settings.aiModel, scenario.failLocal ? before.aiModel : "replacement-model");
     if (scenario.failLocal) assert.deepEqual(h.local.settings, before);
     assertNoPublicSettingsSecret(h);
